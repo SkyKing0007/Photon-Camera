@@ -140,12 +140,7 @@ public final class IrisMotionSettings {
                     clamp(values.clipZoneCoherence, 0.70f, 0.995f), clamp(values.clipZoneDirectionCos, 0.70f, 0.999f),
                     clamp(values.clipZoneSectorSupport, 0.02f, 0.60f), clamp(values.clipZoneSectorOffset, 4f, 20f));
         }
-        public static float currentCOffShadow27001() {
-        SettingsManager sm = PhotonCamera.getSettingsManagerStatic();
-        return sm == null ? 0f : snap01(getFloat(sm, KEY_SHADOWS, 0f), -1f, 1f);
-    }
-
-    public static Snapshot current() { return current(false); }
+        public static Snapshot current() { return current(false); }
         public static Snapshot defaults() { return new Snapshot(true, false, 0.002f, 2.0f, 3.5f, 0.03f, 0.10f, 1.0f, "DEFAULTS", true, 0.9925f, 2f, 1f, 1.6f, 3f, 10f, 0.001f, 0.25f, 0.035f, 0.92f, 0.94f, 0.12f, 9f); }
         private static float clamp(float value, float min, float max) { if (!Float.isFinite(value)) return min; return Math.max(min, Math.min(max, value)); }
         public static final class Snapshot {
@@ -297,6 +292,11 @@ public final class IrisMotionSettings {
     /* IRIS_26968_PHOTO_SHADOWS_SLIDER_BIAS: UI stays at 0.0..1.0,
      * photo tone owner sees 0.30..1.30. No second shader/JPEG/PNG bias. */
     private static final float PHOTO_SHADOWS_BIAS_26968 = 0.30f;
+
+    public static float currentCOffShadow27001() {
+        SettingsManager sm = PhotonCamera.getSettingsManagerStatic();
+        return sm == null ? 0f : snap01(getFloat(sm, KEY_SHADOWS, 0f), -1f, 1f);
+    }
 
     public static Snapshot current() {
         SettingsManager sm = PhotonCamera.getSettingsManagerStatic();
