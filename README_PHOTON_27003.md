@@ -1,0 +1,10 @@
+# Photon 27003 — guarded three-stage vscode.dev handoff
+Base: successful 27002 Actions run 46184837768, published artifact 15279278637, commit 732e78f47fbf9d7acba7fd848cd27062eb3a2307.
+
+Upload **contents** of STAGE_1_UPLOAD_FIRST to repository root preserving nested paths, then STAGE_2_UPLOAD_SECOND, then STAGE_3_TRIGGER_LAST. Existing experimental-clean-photon-rebuild branch only; never dev. Do not replace app/src or upload an APK. The final trigger starts Actions. Retain all historical files.
+
+Photo Experiment C OFF only: GPU execution of exact 27002 tone response; independent bounded capture/terminal recovery; three native adaptive contrast controls; shutter-frozen residual Lanczos-3 final crop for all rear optical anchors. Night, A/B, C ON, DNG, native/vendor, HDR gainmap and existing denoise preserved.
+
+16 exact runtime files, 2693 protected, zero added/deleted runtime files. New GPU pass retains original tone scalar oracle, exact HDR shader and separately retained pre-tone SDR. Local Mesa GLES output within 1 LSB of prior CPU math; actual Android GPU speed and output not yet verified. Capture watchdog now starts before burst submission and covers all-pre-shutter route. Terminal UI independent of camera abort, recovery retires old session/reader only after cleanup and handler acknowledgement. Permanently wedged HAL/native workers cannot safely be force-released; exact device stall cause unconfirmed. Low/Main scale adaptive enhancement above unity; High allows edge softening. Slider settings default 1.00, 0.00–1.00 with .01 resolution. Final JPEG uses active physical grid/requested local magnification once, original RAW/DNG geometry retained. UI cap formula unchanged: min(optical*30,120).
+
+Same mandatory successful 27002 workflow history, exact compiled predecessor artifact and current full-index patch gates, shader toolchain (342 static vs 341), extra exact tone shader pair link, two ABI NDK, full Kotlin/Java/assembleDebug. No build-proven claim; no new APK. No weakened historical compiler gates.
