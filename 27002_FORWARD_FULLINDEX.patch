@@ -1,0 +1,107 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt
+index 14084fdb03928070e09ca0cd53e8ae0f7e505b6b..adb044d712946c69fdb0aade9e9e7f02da8d46a8 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt
+@@ -54,6 +54,47 @@ internal object Iris26978CFinalOutput {
+         }
+     }
+ 
++    // 27002: exact seven-pair PCHIP preview transfer in linear-light Rec.709 luminance.
++    // Preserve legacy signed Shadows, apply one gamut-limited common RGB gain, no color tuning.
++    private val toneInput27002 = doubleArrayOf(0.0,0.025,0.05,0.10,0.15,0.20,0.30,0.40,0.50,0.60,0.70,0.80,0.90,0.95,1.0)
++    private val toneOutput27002 = doubleArrayOf(0.0,0.03529411926865578,0.06765545904636383,0.1349755823612213,0.19531956315040588,0.25849008560180664,0.37837374210357666,0.49663978815078735,0.6053968667984009,0.701880156993866,0.7922705411911011,0.8754631876945496,0.9493629336357117,0.9764705300331116,1.0)
++    private val toneSlope27002 = doubleArrayOf(1.4704203605651858,1.3505665345056095,1.3170384396570447,1.272828962078989,1.234498198426148,1.2338722104732869,1.1906935753766288,1.133124186233352,1.022531857559813,0.9333750939208901,0.8664228582110888,0.7827133249556245,0.6149538074979168,0.5038422808450691,0.4348081350326527)
++    private fun decode27002(x: Double): Double = if (x <= 0.04045) x / 12.92 else Math.pow((x + 0.055) / 1.055, 2.4)
++    private fun encode27002(x: Double): Double = if (x <= 0.0031308) 12.92 * x else 1.055 * Math.pow(x, 1.0 / 2.4) - 0.055
++    private val decodeTable27002 by lazy { DoubleArray(256) { decode27002(it / 255.0) } }
++    private val encodeTable27002 by lazy { IntArray(65537) { kotlin.math.round(encode27002(it / 65536.0) * 255).toInt().coerceIn(0,255) } }
++    private val desiredTable27002 by lazy {
++        var segment = 0
++        DoubleArray(65537) { i ->
++            val q = encode27002(i / 65536.0).coerceIn(0.0,1.0)
++            while (segment < toneInput27002.lastIndex - 1 && q > toneInput27002[segment+1]) segment++
++            val h = toneInput27002[segment+1] - toneInput27002[segment]
++            val t = (q - toneInput27002[segment]) / h
++            val t2 = t*t
++            val t3 = t2*t
++            val y = (2*t3-3*t2+1)*toneOutput27002[segment] + (t3-2*t2+t)*h*toneSlope27002[segment] +
++                (-2*t3+3*t2)*toneOutput27002[segment+1] + (t3-t2)*h*toneSlope27002[segment+1]
++            decode27002(y.coerceIn(0.0,1.0))
++        }
++    }
++    internal fun photoTonePixel27002(legacyTone: Int): Int {
++        val d = decodeTable27002
++        val e = encodeTable27002
++        val desired = desiredTable27002
++        val r = d[(legacyTone ushr 16) and 255]
++        val g = d[(legacyTone ushr 8) and 255]
++        val b = d[legacyTone and 255]
++        val peak = maxOf(r,g,b)
++        if (peak == 0.0) return legacyTone
++        val l = 0.2126*r + 0.7152*g + 0.0722*b
++        val pos = l*65536
++        val lo = pos.toInt().coerceIn(0,65535)
++        val target = desired[lo] + (pos-lo)*(desired[lo+1]-desired[lo])
++        val gain = minOf(target/l,1.0/peak).coerceAtLeast(1.0)
++        fun adjusted(channel: Double): Int = e[kotlin.math.round(channel*gain*65536).toInt().coerceIn(0,65536)]
++        return (legacyTone and -0x1000000) or (adjusted(r) shl 16) or (adjusted(g) shl 8) or adjusted(b)
++    }
++
+     fun recalibratePhoto27001(source: Bitmap, shadows: Float): Bitmap {
+         require(!source.isRecycled && source.config == Bitmap.Config.ARGB_8888 && source.colorSpace?.isSrgb == true)
+         val table = photoToneLut27001(shadows)
+@@ -69,8 +110,9 @@ internal object Iris26978CFinalOutput {
+                 source.getPixels(pixels, 0, source.width, 0, y, source.width, count)
+                 for (i in 0 until source.width * count) {
+                     val v = pixels[i]
+-                    pixels[i] = (v and -0x1000000) or (table[(v ushr 16) and 255] shl 16) or
++                    val legacyTone = (v and -0x1000000) or (table[(v ushr 16) and 255] shl 16) or
+                         (table[(v ushr 8) and 255] shl 8) or table[v and 255]
++                    pixels[i] = photoTonePixel27002(legacyTone)
+                 }
+                 target.setPixels(pixels, 0, source.width, 0, y, source.width, count)
+                 y += count
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+index fdd2c5828d15b67d390754b78c2c7d9ed2f38d58..6cf7d5dfd59a366b66535b1f8c562cc85719991d 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+@@ -576,8 +576,10 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 // and avoid a hard gain boundary across gradual illumination.
+                 float excess = max(targetHdrLuma - 1.0, 0.0);
+                 float originalSdrLuma = sdrLuma;
++                vec3 originalEncoded = vec3(0.0);
+                 if (uRetune27001 != 0) {
+-                    originalSdrLuma = max(dot(srgbToLinear(texture(uPreToneSdrTexture, vTexCoord).rgb), LINEAR_SRGB_LUMA), 0.0);
++                    originalEncoded = texture(uPreToneSdrTexture, vTexCoord).rgb;
++                    originalSdrLuma = max(dot(srgbToLinear(originalEncoded), LINEAR_SRGB_LUMA), 0.0);
+                 }
+                 float highlightWeight = smoothstep(0.40, 0.80, originalSdrLuma);
+                 float headroomWeight = smoothstep(0.0, 0.50, excess);
+@@ -591,6 +593,16 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                     // Preserve the original incremental linear-light highlight pop,
+                     // not the old SDR brightness; keep the existing advertised HDR ceiling.
+                     float retainedHeadroom = (strengthRatio - 1.0) * (originalSdrLuma + uOffset);
++                    // 27002: the measured solar gain-map shoulder can be brighter in gain
++                    // than its center. Reduce only the extreme, nearly neutral shoulder's
++                    // incremental HDR light; keep the actual peak, SDR base, ordinary
++                    // highlights and chromatic detail. No spatial masks or blur.
++                    float colorSpread = max(max(originalEncoded.r, originalEncoded.g), originalEncoded.b)
++                        - min(min(originalEncoded.r, originalEncoded.g), originalEncoded.b);
++                    float extremeHeadroom = smoothstep(1.25, 3.0, excess);
++                    float shoulder = 1.0 - smoothstep(0.72, 0.96, originalSdrLuma);
++                    float neutralEvidence = 1.0 - smoothstep(0.10, 0.32, colorSpread);
++                    retainedHeadroom *= 1.0 - 0.15 * extremeHeadroom * shoulder * neutralEvidence;
+                     strengthRatio = min(uMaxGainRatio, 1.0 + retainedHeadroom / (sdrLuma + uOffset));
+                 }
+                 float gainEv = log2(strengthRatio);
+diff --git a/app/version.properties b/app/version.properties
+index f7d009461f685e442a4bb388ad1b751ee477453c..81f72373a264cfb11e341def58a4a46aae5dc783 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727001
+-VERSION_BUILD=27001
++VERSION_NAME=0.9727002
++VERSION_BUILD=27002
