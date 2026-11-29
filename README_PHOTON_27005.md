@@ -1,0 +1,10 @@
+# Photon 27005 — guarded three-stage vscode.dev handoff
+Authority: successful 27004 Actions run 46204906483, artifact 15288290120, commit fe4bde2b02712e70efe9d503ae61af005018a2be.
+
+Upload all contents of STAGE_1_UPLOAD_FIRST to repository root preserving paths, then STAGE_2_UPLOAD_SECOND, then STAGE_3_TRIGGER_LAST. Existing experimental-clean-photon-rebuild only; never dev. Do not overwrite app/src or upload APK. Retain historical inputs. Commit message in 27005_COMMIT_MESSAGE.txt.
+
+Six exact modified runtime files, 2703 protected, no added/deleted runtime files. C Photo OFF only: reference rendering uses one common endpoint-preserving contrast, chroma and small strong-orange correction inside the existing GPU tone pass. The user Saturation is a separate shutter-frozen 0..2 control, 1 neutral relative to new rendering. Existing shared slider range and tenths increment are unchanged; no new settings or unrelated UI changes. The same SDR bitmap is used by JPEG/R and its gain-map calculation; only true HDR headroom is boosted, up to 22% of existing incremental highlight light and within the original 2x gain-map ceiling, with extreme shoulder protection retained. Existing watermark code and encoding unchanged. No new raster-wide CPU loop, readback, pass, or RAW changes.
+
+Five actual paired SDR JPEGs used for reference fitting. The common rendering decreases mean encoded RGB error across the set from 2.20 to 1.93 codes (4/5 closer); the orange scene is less close because its Lightroom edit differs. The earlier AI visual previews were illustrative, not pipeline outputs. This fit is not exact Lightroom reproduction, nor does it prove on-device HDR appearance. The GPU numerical checks execute the actual SDR/HDR shader strings on Mesa software GLES; Android hardware and new device captures remain NOT RUN.
+
+The previous exact guarded workflow remains, including historical tests, real pinned GLSL/SPIR-V/optimizer validation, full dual ABI NDK/Kotlin/Java/assemble, physical source invariance and sole artifact publication. Prepared for Actions only; no 27005 APK or successful Actions run yet.
