@@ -1,0 +1,1323 @@
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/CMakeLists.txt
+index 2689d3e8cb4bb727c46f9bd754a77bfdcbd8e285..062418a4a40f74649b168b38cb67c9a89f4436f3 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/CMakeLists.txt
+@@ -21,7 +21,7 @@ else()
+ endif()
+ set(LKRL_GEN "${CMAKE_CURRENT_BINARY_DIR}/lkrl_gen")
+ file(MAKE_DIRECTORY "${LKRL_GEN}")
+-set(LKRL_SHADERS resid werr wavg wminh wminv adj nes ne_apply ne_zupd zupd jac jacblk upfine rescue_e rescue_apply solveblk local_search gstats wguide wvalid lkfit hyb adj_wg fin edgeshift cdupd cdrow le_tensor le_blur le_apply dln_apply axn_apply gcf_apply canc_apply rcd_start prior_conv)
++set(LKRL_SHADERS resid werr wavg wminh wminv adj nes ne_apply ne_zupd zupd jac jacblk upfine rescue_e rescue_apply solveblk local_search gstats wguide wvalid lkfit hyb adj_wg fin edgeshift cdupd cdrow le_tensor le_blur le_apply dln_apply axn_apply gcf_apply canc_apply rcd_start prior_conv phase_fft phase_cross)
+ set(LKRL_INCS "")
+ foreach(sh ${LKRL_SHADERS})
+   add_custom_command(
+@@ -77,7 +77,7 @@ if(NOT ANDROID)
+   find_path(LKRL_VULKAN_INCLUDE vulkan/vulkan.h HINTS /opt/homebrew/include /usr/local/include REQUIRED)
+ endif()
+ 
+-add_library(lkrl_core STATIC lkrl_gpu.cpp lkrl_solver.cpp lkrl_host.cpp lkrl_mhc.cpp lkrl_image.cpp lkrl_finish.cpp lkrl_adapter.cpp lkrl_full.cpp lkrl_lfc.cpp lkrl_blocksearch.cpp lkrl_patchseed.cpp lkrl_gpulk.cpp lkrl_prior.cpp)
++add_library(lkrl_core STATIC lkrl_gpu.cpp lkrl_solver.cpp lkrl_host.cpp lkrl_mhc.cpp lkrl_image.cpp lkrl_finish.cpp lkrl_adapter.cpp lkrl_full.cpp lkrl_lfc.cpp lkrl_blocksearch.cpp lkrl_patchseed.cpp lkrl_gpulk.cpp lkrl_prior.cpp lkrl_phase.cpp)
+ add_dependencies(lkrl_core lkrl_shaders)
+ target_include_directories(lkrl_core PUBLIC "${LKRL_DIR}" "${SRP_DIR}" "${LKRL_GEN}" ${LKRL_VULKAN_INCLUDE})
+ target_compile_features(lkrl_core PUBLIC cxx_std_17)
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_adapter.cpp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_adapter.cpp
+index 211678abfaa1d3da7f7f98fd7893c021f61d2cd3..3164113fadd409e701009cff5757381b172e56cb 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_adapter.cpp
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_adapter.cpp
+@@ -12,6 +12,12 @@
+ #include <cstdlib>
+ 
+ #include "lkrl_prior.h"
++#ifdef __ANDROID__
++#include <android/log.h>
++#define LKRA_LOG(...) __android_log_print(ANDROID_LOG_INFO, "RawLensLkr", __VA_ARGS__)
++#else
++#define LKRA_LOG(...) (std::fprintf(stderr, __VA_ARGS__), std::fputc('\n', stderr))
++#endif
+ #include "lkrl_api.h"
+ 
+ namespace lkrl {
+@@ -356,8 +362,46 @@ bool Solver::solveEnd(PendingPtr* pend, std::vector<float>* x_out, SolveStats* s
+                               prm.highlight_desat && prm.highlight_recovery &&
+                                   !(std::getenv("IRIS26985C_LKRL_HL_REC") && std::getenv("IRIS26985C_LKRL_HL_REC")[0] == '0')};
+     std::string ferr;
++    const size_t pixels = size_t(H) * W;
++    const std::vector<float> x_solved = *x_out;
+     fin_done = lite_.finish(z.data(), x_out, H, W, fa, T.nscale.empty() ? nullptr : &T.nscale, &ferr);
+-    if (!fin_done) std::fprintf(stderr, "lkr-lite: gpu finish failed (%s), CPU path\n", ferr.c_str());
++    if (!fin_done) {
++      LKRA_LOG("finish: GPU failed (%s), CPU path", ferr.c_str());
++    } else {
++      // The tile is planar RGB. Check each channel using pixels below the
++      // highlight ramp, where the finish should preserve the overall colour.
++      std::array<double, 3> before{}, after{};
++      size_t count = 0;
++      bool finite = true;
++      for (int y = 0; y < H; y += 7)
++        for (int x = 0; x < W; x += 5) {
++          const size_t i = size_t(y) * W + x;
++          bool highlight = false;
++          for (int c = 0; c < 3; ++c) {
++            finite &= std::isfinite((*x_out)[c * pixels + i]);
++            highlight |= x_solved[c * pixels + i] >= 0.85f * prm.clip;
++          }
++          if (highlight) continue;
++          ++count;
++          for (int c = 0; c < 3; ++c) {
++            before[c] += x_solved[c * pixels + i];
++            after[c] += (*x_out)[c * pixels + i];
++          }
++        }
++      fin_done = finite;
++      const double n = std::max(size_t{1}, count);
++      for (int c = 0; c < 3; ++c) {
++        before[c] /= n;
++        after[c] /= n;
++        fin_done &= std::abs(after[c] - before[c]) <= 0.005 + 0.25 * std::abs(before[c]);
++      }
++      if (!fin_done)
++        LKRA_LOG("finish: RGB means %.4f %.4f %.4f -> %.4f %.4f %.4f, CPU path",
++                 before[0], before[1], before[2], after[0], after[1], after[2]);
++    }
++    if (!fin_done) *x_out = x_solved;
++  } else {
++    LKRA_LOG("finish: CPU path (%s)", fin_cpu ? "LKRL_FIN_CPU" : "fallback chroma");
+   }
+   if (!fin_done) FinishLook(z.data(), x_out->data(), H, W, prm, T.nscale.empty() ? nullptr : T.nscale.data(), nullptr);
+   if (!T.holdout_raw.empty()) {
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_full.cpp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_full.cpp
+index 66d48bdc4a5e551e86f0f193d25bbc6e19e8d1de..27d0228dbd5972ef1dde5d57f6c3a4e2d1d2b821 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_full.cpp
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_full.cpp
+@@ -22,6 +22,7 @@
+ #include "lkrl_host.h"
+ #include "lkrl_gpulk.h"
+ #include "lkrl_patchseed.h"
++#include "lkrl_phase.h"
+ 
+ namespace lkrl { std::atomic<long long> g_prep_us[3];   // prep profile (LKRL_PREP_LOG): tile LK, quadrant LK, patch seed
+ }
+@@ -112,6 +113,37 @@ std::vector<float> BinnedGrey(const RawFrame& f, const Grid& g, int bin, const f
+   return out;
+ }
+ 
++// Stratified Bayer-cell averages on a common grid. Read packed rows once
++// per sample line and retain the same sensor-space mapping in every frame.
++void PhaseGuide(const RawFrame& f, const Grid& g, const float black[4], float white, float* out) {
++  constexpr int side = PhaseSearch::kSide;
++  constexpr int taps = 4;
++  const int cells_x = g.w / 2, cells_y = g.h / 2;
++  float scale[4];
++  for (int c = 0; c < 4; ++c) scale[c] = 1.0f / (white - black[c]);
++  std::vector<uint16_t> unpacked(f.packed_bits > 0 ? size_t(2) * g.w : 0);
++  for (int y = 0; y < side; ++y) {
++    float* dst = out + y * side;
++    std::fill_n(dst, side, 0.0f);
++    for (int j = 0; j < taps; ++j) {
++      const int sy = g.y0 + 2 * ((2 * (y * taps + j) + 1) * cells_y / (2 * side * taps));
++      const auto* a = RowSamples(f, sy, g.x0, g.w, unpacked.data());
++      const auto* b = RowSamples(f, sy + 1, g.x0, g.w,
++                                 f.packed_bits > 0 ? unpacked.data() + g.w : nullptr);
++      const int c = ((sy & 1) << 1) | (g.x0 & 1);
++      const int d = c ^ 2;
++      for (int x = 0; x < side; ++x) {
++        for (int i = 0; i < taps; ++i) {
++          const int sx = 2 * ((2 * (x * taps + i) + 1) * cells_x / (2 * side * taps));
++          dst[x] += (a[sx] - black[c]) * scale[c] + (a[sx + 1] - black[c ^ 1]) * scale[c ^ 1]
++                  + (b[sx] - black[d]) * scale[d] + (b[sx + 1] - black[d ^ 1]) * scale[d ^ 1];
++        }
++      }
++    }
++    for (int x = 0; x < side; ++x) dst[x] *= 1.0f / (4 * taps * taps);
++  }
++}
++
+ // Average the PC bilinear RGB guide directly onto Lite's existing alignment
+ // grid. Three normalized sensor rows suffice, even for packed input.
+ std::vector<float> BinnedBilinearGrey(const RawFrame& frame, const Grid& g, int bin,
+@@ -178,6 +210,25 @@ static void BoxBlurGrey(std::vector<float>* a, int n, int r) {
+   }
+ }
+ 
++// Low-pass the phase guide before correlation and photometric ranking.
++static void SmoothPhaseGuide(float* guide) {
++  constexpr int side = PhaseSearch::kSide;
++  std::array<float, PhaseSearch::kPixels> horizontal;
++  constexpr float taps[] = {1.0f / 16, 4.0f / 16, 6.0f / 16, 4.0f / 16, 1.0f / 16};
++  for (int y = 0; y < side; ++y)
++    for (int x = 0; x < side; ++x) {
++      float sum = 0.0f;
++      for (int k = -2; k <= 2; ++k) sum += taps[k + 2] * guide[y * side + std::clamp(x + k, 0, side - 1)];
++      horizontal[y * side + x] = sum;
++    }
++  for (int y = 0; y < side; ++y)
++    for (int x = 0; x < side; ++x) {
++      float sum = 0.0f;
++      for (int k = -2; k <= 2; ++k) sum += taps[k + 2] * horizontal[std::clamp(y + k, 0, side - 1) * side + x];
++      guide[y * side + x] = sum;
++    }
++}
++
+ int AutoTileSize(int w, int h, int s, int overlap, int align) {
+   // The grid fitted to this frame (2026-11-20): target 416 at 1x, 320 at 2x (Mali-G615 cache), up to 5 %
+   // above it when that saves a row or column, then the smallest tile giving that grid (the last tile no
+@@ -400,6 +451,28 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
+     static const int coarse_thr = std::getenv("IRIS26985C_LKRL_COARSE_THR") ? std::atoi(std::getenv("IRIS26985C_LKRL_COARSE_THR")) : 0;
+     const int ncpu = std::max(1, int(std::thread::hardware_concurrency()));
+     const int nthr = std::max(1, std::min(K - 1, coarse_thr > 0 ? coarse_thr : std::max(1, ncpu - 1)));
++    std::vector<std::vector<PhasePeak>> phase;
++    // The full sensor contains context outside a crop that can break a
++    // repeating pattern. Use a common Bayer-aligned grid for all frames.
++    const Grid phase_grid{ox, oy, (W - ox) & ~1, (H - oy) & ~1};
++    if (prm.phase_seed && s == 2 && K > 1 && K <= 32 &&
++        !hdr && !prm.paper_parity && g.w >= 256 && g.h >= 256 &&
++        !std::getenv("IRIS26985C_LKRL_AFFINE_FILE")) {
++      Gpu phase_gpu;
++      PhaseSearch search(phase_gpu, K);
++      std::vector<float> guides(size_t(K) * PhaseSearch::kPixels);
++      std::vector<std::thread> guide_workers;
++      for (int tt = 0; tt < nthr; ++tt)
++        guide_workers.emplace_back([&, tt] {
++          for (int k = tt; k < K; k += nthr) {
++            float* guide = guides.data() + size_t(k) * PhaseSearch::kPixels;
++            PhaseGuide(frames[k], phase_grid, black, white, guide);
++            SmoothPhaseGuide(guide);
++          }
++        });
++      for (auto& thread : guide_workers) thread.join();
++      if (search.prepare(guides.data()) && search.dispatch()) search.rank(guides.data(), &phase);
++    }
+     std::vector<std::thread> pool;
+     for (int tt = 0; tt < nthr; ++tt)
+       pool.emplace_back([&, tt] {
+@@ -426,6 +499,35 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
+           // only), other bursts bit-identical. LKRL_COARSE_IT / debug.lkr.coarseit = the old 40 for A/B.
+           static const int coarse_it = std::getenv("IRIS26985C_LKRL_COARSE_IT") ? std::atoi(std::getenv("IRIS26985C_LKRL_COARSE_IT")) : 16;
+           std::array<double, 6> q = LkAffine(lref, mov.data(), coarse_it);
++          if (!phase.empty()) {
++            const auto& peaks = phase[size_t(k - 1)];
++            const auto& peak = peaks.front();
++            // Phase correlation maps reference to moving. LK samples the reference
++            // at each moving pixel and therefore needs the inverse translation.
++            const double dx = -peak.x * phase_grid.w / (PhaseSearch::kSide * double(bin));
++            const double dy = -peak.y * phase_grid.h / (PhaseSearch::kSide * double(bin));
++            const double cx = bw * 0.5, cy = bh * 0.5;
++            const double qx = (q[0] - 1) * cx + q[1] * cy + q[2];
++            const double qy = q[3] * cx + (q[4] - 1) * cy + q[5];
++            if (std::hypot(dx - qx, dy - qy) > 1.0) {
++              const std::array<double, 6> seed{1, 0, dx, 0, 1, dy};
++              const auto candidate = LkAffine(lref, mov.data(), coarse_it, &seed);
++              const double candidate_x = (candidate[0] - 1) * cx + candidate[1] * cy + candidate[2];
++              const double candidate_y = candidate[3] * cx + (candidate[4] - 1) * cy + candidate[5];
++              // A repeating crop can give a lower residual at the wrong repeat.
++              // Only let the wider view override it when it resolves the peak
++              // and the refined displacement stays in the same basin.
++              const bool wider_context = g.w < phase_grid.w && g.h < phase_grid.h &&
++                  peaks.size() > 1 && peak.cost < 0.75f * peaks[1].cost &&
++                  std::hypot(dx - qx, dy - qy) * bin > 8.0 &&
++                  std::hypot(dx - candidate_x, dy - candidate_y) * bin < 4.0;
++              if (wider_context || LkCompareFits(lref, mov.data(), q, candidate).improves(0.95)) {
++                q = candidate;
++                if (std::getenv("IRIS26985C_LKRL_PRINT_AFFINE"))
++                  std::fprintf(stderr, "phase seed selected for frame %d\n", k);
++              }
++            }
++          }
+           const int alignment_scale = prm.paper_parity ? 1 : bin;
+           q[2] *= alignment_scale;
+           q[5] *= alignment_scale;
+@@ -801,6 +903,12 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
+             qref.push_back(LkPrepare(sr.data(), gs, gs, 2));
+           }
+       }
++      static const double sub_prior_override = [] {
++        const char* value = std::getenv("IRIS26985C_LKRL_SUB_PRIOR");
++        const double strength = value ? std::atof(value) : -1.0;
++        return std::isfinite(strength) && strength >= 0.0 ? strength : -1.0;
++      }();
++      const double sub_prior = sub_prior_override >= 0.0 ? sub_prior_override : (s == 2 ? 0.031 : 0.0);
+       // Frames are independent: the worker plus up to 2 helper threads (3
+       // workers x 3 <= 9 threads on the 8-core phone; the solver threads mostly
+       // wait on the GPU meanwhile). Per-frame results are identical.
+@@ -836,7 +944,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
+               const double tgx = pt[2] * 0.5, tgy = pt[5] * 0.5;   // tile affine in grey px
+               std::array<double, 6> ps{pt[0], pt[1], pt[0] * qx + pt[1] * qy + tgx - qx,
+                                        pt[3], pt[4], pt[3] * qx + pt[4] * qy + tgy - qy};
+-              const std::array<double, 6> pq = LkAffine(sr, sm.data(), 30, &ps);
++              const std::array<double, 6> pq = LkAffine(sr, sm.data(), 30, &ps, sub_prior);
+               const auto fit = LkCompareFits(sr, sm.data(), ps, pq);
+               const bool keep = fit.improves(prm.sub_lk_gain);
+               if (std::getenv("IRIS26985C_LKR_DEBUG_SUB"))
+@@ -947,7 +1055,7 @@ bool MergeFull(Gpu* gpu, const std::vector<RawFrame>& frames_in, int W, int H, c
+           }
+           std::vector<LkJob> sj;
+           for (size_t i = 0; i < subs.size(); ++i) sj.push_back({&qref[subs[i].qi], sms[i].data(), subs[i].ps});
+-          if (!lkgpu.run(sj, 30)) { o.fail = true; return; }
++          if (!lkgpu.run(sj, 30, sub_prior)) { o.fail = true; return; }
+           for (size_t i = 0; i < subs.size(); ++i) {
+             const Sub& sb = subs[i];
+             const LkRef& sr = qref[sb.qi];
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_full.h b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_full.h
+index 263a638a46a33751db9f7d9d97be5cfbd49c4c0b..2d662bba720b6f4d103d0610c5fb88f8967a8de4 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_full.h
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_full.h
+@@ -78,6 +78,7 @@ struct FullParams {
+   // motion + block search. Noise estimation, schedule and prior stay.
+   bool paper_parity = false;
+   bool tile_lk = true;
++  bool phase_seed = true;  // 2x global affine candidate from Vulkan phase correlation
+   // Reference = sharpest frame (Laplacian of the Bayer-cell grey, per unit
+   // brightness), not simply the first: a wind- or shake-blurred first frame
+   // otherwise becomes the image LK-SR builds on (pine in IMG_20261104_111404).
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_gpulk.cpp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_gpulk.cpp
+index 6cb19fe227a131f044cfb4c5539b48afe17ce8b9..2c942fcc3533a1c1f23d19cfd357ad4799e197c8 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_gpulk.cpp
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_gpulk.cpp
+@@ -37,7 +37,7 @@ Buffer& LkBatchGpu::buf(int slot, size_t bytes, bool host_read) {   // grow-only
+   return bufs_[slot];
+ }
+ 
+-bool LkBatchGpu::run(std::vector<LkJob>& jobs, int iters) {
++bool LkBatchGpu::run(std::vector<LkJob>& jobs, int iters, double seed_prior) {
+   if (!ok_) return false;
+   if (jobs.empty()) return true;
+   const LkRef& r0 = *jobs[0].ref;
+@@ -112,7 +112,13 @@ bool LkBatchGpu::run(std::vector<LkJob>& jobs, int iters) {
+         int c = 0;
+         for (int a = 0; a < 6; ++a)
+           for (int bb = a; bb < 6; ++bb) A[a][bb] = A[bb][a] = S[c++];
+-        for (int a = 0; a < 6; ++a) { b[a] = S[21 + a]; A[a][a] += 1e-6; }
++        for (int a = 0; a < 6; ++a) b[a] = S[21 + a];
++        if (seed_prior > 0.0)
++          LkApplySeedPrior(A, b, H, W, lv, p[size_t(f)], jobs[size_t(f)].p, seed_prior);
++        for (int a = 0; a < 6; ++a) {
++          for (int bb = 0; bb < a; ++bb) A[a][bb] = A[bb][a];
++          A[a][a] += 1e-6;
++        }
+         if (!LkSolve6(A, b, dp)) { active[size_t(f)] = 0; continue; }
+         for (int a = 0; a < 6; ++a) p[size_t(f)][size_t(a)] += dp[a];
+         if (std::max(std::fabs(dp[2]), std::fabs(dp[5])) < 1e-3) active[size_t(f)] = 0;
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_gpulk.h b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_gpulk.h
+index 416bcd39a12faf269aee8c85e048dc963932275c..1e428cdb973ac3b76e44ae5f0b02e25becbfad09 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_gpulk.h
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_gpulk.h
+@@ -26,7 +26,7 @@ class LkBatchGpu {
+   ~LkBatchGpu();
+   bool ok() const { return ok_; }
+   // Same result contract as LkAffine(*job.ref, job.mov, iters, &job.p) for every job.
+-  bool run(std::vector<LkJob>& jobs, int iters);
++  bool run(std::vector<LkJob>& jobs, int iters, double seed_prior = 0.0);
+ 
+  private:
+   Buffer& buf(int slot, size_t bytes, bool host_read);
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_host.cpp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_host.cpp
+index 3590aef56ec15270dfd9797fd02b27296fda8153..a3cf706237eb3f41b1ea74b622314244165bc036 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_host.cpp
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_host.cpp
+@@ -421,7 +421,41 @@ std::vector<std::vector<double>> LkMovPyramid(const LkRef& ref, const float* mov
+ 
+ bool LkSolve6(double A[6][6], double b[6], double x[6]) { return solve6(A, b, x); }
+ 
+-std::array<double, 6> LkAffine(const LkRef& ref, const float* mov, int iters, const std::array<double, 6>* p0) {
++void LkApplySeedPrior(double A[6][6], double b[6], int h, int w, int level,
++                      const std::array<double, 6>& warp, const std::array<double, 6>& seed,
++                      double strength) {
++  // The 2x2 gradient tensor measures how well the patch constrains motion
++  // in two directions. Keep the full local fit where both are observable.
++  const double energy = A[2][2] + A[5][5];
++  if (energy <= 0.0) return;
++  const double gap = std::hypot(A[2][2] - A[5][5], 2.0 * A[2][5]);
++  const double anisotropy = std::min(gap / energy, 1.0);
++  const double weight = strength * energy * std::clamp((anisotropy - 0.78) / 0.18, 0.0, 1.0);
++  if (weight == 0.0) return;
++
++  // Penalize mean squared pixel displacement from the parent warp over
++  // the patch, using the moments of its pixel-centre coordinates.
++  const double x = w * 0.5, y = h * 0.5;
++  const double gram[3][3] = {
++      {x * x + (double(w) * w - 1.0) / 12.0, x * y, x},
++      {x * y, y * y + (double(h) * h - 1.0) / 12.0, y},
++      {x, y, 1.0}};
++  const double scale = std::ldexp(1.0, -level);
++  for (int axis : {0, 3}) {
++    const double delta[3] = {seed[axis] - warp[axis], seed[axis + 1] - warp[axis + 1],
++                             scale * seed[axis + 2] - warp[axis + 2]};
++    for (int j = 0; j < 3; ++j) {
++      for (int k = 0; k < 3; ++k) {
++        const double v = weight * gram[j][k];
++        b[axis + j] += v * delta[k];
++        if (k >= j) A[axis + j][axis + k] += v;
++      }
++    }
++  }
++}
++
++std::array<double, 6> LkAffine(const LkRef& ref, const float* mov, int iters,
++                               const std::array<double, 6>* p0, double seed_prior) {
+   const int levels = int(ref.r.size());
+   std::array<double, 6> p{1, 0, 0, 0, 1, 0};
+   if (p0) p = *p0;
+@@ -481,6 +515,8 @@ std::array<double, 6> LkAffine(const LkRef& ref, const float* mov, int iters, co
+         b[0] += ex[1]; b[1] += ex[0] * uy; b[2] += ex[0];
+         b[3] += ey[1]; b[4] += ey[0] * uy; b[5] += ey[0];
+       }
++      if (p0 && seed_prior > 0.0)
++        LkApplySeedPrior(A, b, H, W, lv, p, *p0, seed_prior);
+       for (int a = 0; a < 6; ++a) {
+         for (int c = 0; c < a; ++c) A[a][c] = A[c][a];
+         A[a][a] += 1e-6;
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_host.h b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_host.h
+index a80c8e9eff7d075b7b5bde1a338724415ff0fdf8..e8e94967bd6d9823dedb0912ec7731411d309e8e 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_host.h
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_host.h
+@@ -52,7 +52,10 @@ struct LkRef {
+   std::vector<int> hs, ws;
+ };
+ LkRef LkPrepare(const float* ref, int h, int w, int levels);
+-std::array<double, 6> LkAffine(const LkRef& ref, const float* mov, int iters, const std::array<double, 6>* p0 = nullptr);
++// With a seed, seed_prior weights the patch-wide displacement from it
++// relative to the total image gradient energy.
++std::array<double, 6> LkAffine(const LkRef& ref, const float* mov, int iters,
++                               const std::array<double, 6>* p0 = nullptr, double seed_prior = 0.0);
+ struct LkFitComparison {
+   double seed_error = 0;
+   double candidate_error = 0;
+@@ -71,6 +74,10 @@ LkFitComparison LkCompareFits(const LkRef& ref, const float* mov,
+ // LkAffine's pieces for the batched GPU version (lkrl_gpulk): the moving image's pyramid (same
+ // blur / decimation as LkAffine) and its 6x6 solve.
+ std::vector<std::vector<double>> LkMovPyramid(const LkRef& ref, const float* mov);
++// Adds the coherence-gated parent warp prior to the upper triangle and RHS.
++void LkApplySeedPrior(double A[6][6], double b[6], int h, int w, int level,
++                      const std::array<double, 6>& warp, const std::array<double, 6>& seed,
++                      double strength);
+ bool LkSolve6(double A[6][6], double b[6], double x[6]);
+ 
+ }  // namespace lkrl
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_jni.cpp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_jni.cpp
+index e4d413e96f6fc325081af035510b0e9d6d187a87..0f525648dda993cd34afe017d6fa6d005810c3f8 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_jni.cpp
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_jni.cpp
+@@ -145,6 +145,7 @@ jobject Merge(JNIEnv* env, jobjectArray frames, jint w, jint h, jint row_stride_
+     char v[PROP_VALUE_MAX] = {0};
+     if (__system_property_get("debug.iris26985c.workers", v) > 0) prm.workers = std::atoi(v);
+     if (__system_property_get("debug.iris26985c.tilelk", v) > 0 && v[0] == '0') prm.tile_lk = false;
++    if (__system_property_get("debug.iris26985c.phaseseed", v) > 0) prm.phase_seed = v[0] == '1';
+     // A/B of the colour-difference fit: debug.lkr.cdfit = D radius, -1 = the old independent fit (read once per process).
+     if (__system_property_get("debug.iris26985c.cdfit", v) > 0 && v[0]) setenv("IRIS26985C_LKRL_CDFIT", v, 0);
+     if (__system_property_get("debug.iris26985c.chromasupport", v) > 0 && v[0]) setenv("IRIS26985C_LKRL_CHROMA_SUPPORT", v, 0);
+@@ -183,6 +184,8 @@ jobject Merge(JNIEnv* env, jobjectArray frames, jint w, jint h, jint row_stride_
+     if (__system_property_get("debug.iris26985c.coarsethr", v) > 0 && v[0] && v[0] != '-') setenv("IRIS26985C_LKRL_COARSE_THR", v, 1);
+     // Blown-highlight neutralise A/B: debug.lkr.hlold=1 = the old all-channels-clipped rule (pink / yellow).
+     if (__system_property_get("debug.iris26985c.hlold", v) > 0 && v[0] == '1') setenv("IRIS26985C_LKRL_HL_OLD", "1", 0);
++    // A/B for GPU-specific output (Adreno 650 pink LK-R, 2026-11-27): 1 = CPU finish (FinishLook).
++    if (__system_property_get("debug.iris26985c.fincpu", v) > 0 && v[0] == '1') setenv("IRIS26985C_LKRL_FIN_CPU", "1", 0);
+     // Highlight reconstruction A/B: debug.lkr.hlrec = 0 off (read once per process).
+     if (__system_property_get("debug.iris26985c.hlrec", v) > 0 && v[0]) setenv("IRIS26985C_LKRL_HL_REC", v, 0);
+     // A/B of the DCT look: debug.lkr.fb = 0 no DCT pass; debug.lkr.prior = 1 / 0 forces shadow-luma denoise on / off.
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_phase.cpp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_phase.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c159b10035412348cc28ae8c95f98719429ca723
+--- /dev/null
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_phase.cpp
+@@ -0,0 +1,186 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "lkrl_phase.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <limits>
++#include <thread>
++
++namespace lkrl {
++namespace {
++const uint32_t kFftSpv[] = {
++#include "phase_fft.inc"
++};
++const uint32_t kCrossSpv[] = {
++#include "phase_cross.inc"
++};
++constexpr double kPi = 3.14159265358979323846;
++}  // namespace
++
++PhaseSearch::PhaseSearch(Gpu& gpu, uint32_t count) : gpu_(gpu), count_(count) {
++  if (!gpu.ok() || count < 2 || count > 32) return;
++  fft_ = gpu.pipeline(kFftSpv, sizeof(kFftSpv), 3, 4);
++  cross_ = gpu.pipeline(kCrossSpv, sizeof(kCrossSpv), 2, 0);
++  if (!fft_.pipe || !cross_.pipe) return;
++
++  const size_t bytes = size_t(count) * kPixels * 8;
++  image_ = gpu.alloc(bytes);
++  a_ = gpu.alloc(bytes);
++  b_ = gpu.alloc(bytes);
++  const size_t correlationBytes = size_t(count - 1) * kPixels * 8;
++  product_ = gpu.alloc(correlationBytes);
++  result_ = gpu.alloc(correlationBytes, true);
++  weights_ = gpu.alloc(kSide / 2 * 8);
++  if (!image_.map || !a_.map || !b_.map || !product_.map || !result_.map || !weights_.map) return;
++  for (uint32_t i = 0; i < kSide / 2; ++i) {
++    const double angle = -2.0 * kPi * i / kSide;
++    weights_.as<float>()[2 * i] = float(std::cos(angle));
++    weights_.as<float>()[2 * i + 1] = float(std::sin(angle));
++  }
++  row_ = gpu.set(fft_, {&image_, &a_, &weights_});
++  col_ = gpu.set(fft_, {&a_, &b_, &weights_});
++  mul_ = gpu.set(cross_, {&b_, &product_});
++  irow_ = gpu.set(fft_, {&product_, &a_, &weights_});
++  icol_ = gpu.set(fft_, {&a_, &result_, &weights_});
++  ready_ = row_ && col_ && mul_ && irow_ && icol_;
++}
++
++PhaseSearch::~PhaseSearch() {
++  if (!gpu_.ok()) return;
++  if (row_) gpu_.resetSets();
++  for (auto* buffer : {&image_, &a_, &b_, &product_, &result_, &weights_}) gpu_.free(*buffer);
++  gpu_.destroy(fft_);
++  gpu_.destroy(cross_);
++}
++
++bool PhaseSearch::prepare(const float* guides, bool windowed) {
++  hasInput_ = hasResult_ = false;
++  if (!ready_ || !guides) return false;
++  std::array<float, kSide> window{};
++  for (uint32_t i = 0; i < kSide; ++i)
++    window[i] = float(.5 - .5 * std::cos(2.0 * kPi * i / (kSide - 1)));
++  float* pairs = image_.as<float>();
++  for (uint32_t k = 0; k < count_; ++k) {
++    const float* guide = guides + size_t(k) * kPixels;
++    double sum = 0.0;
++    for (uint32_t i = 0; i < kPixels; ++i) {
++      if (!std::isfinite(guide[i])) return false;
++      sum += guide[i];
++    }
++    const float mean = float(sum / kPixels);
++    for (uint32_t y = 0; y < kSide; ++y) {
++      for (uint32_t x = 0; x < kSide; ++x) {
++        const float v = guide[y * kSide + x];
++        *pairs++ = windowed ? v : (v - mean) * window[x] * window[y];
++        *pairs++ = 0.0f;
++      }
++    }
++  }
++  return hasInput_ = true;
++}
++
++bool PhaseSearch::dispatch() {
++  if (!hasInput_) return false;
++  const uint32_t comparisons = count_ - 1;
++  const int32_t forward = 0, inverse = 1;
++  gpu_.begin();
++  gpu_.dispatch(fft_, row_, &forward, kSide, count_);
++  gpu_.dispatch(fft_, col_, &forward, kSide, count_);
++  gpu_.dispatch(cross_, mul_, nullptr, kPixels / 64, comparisons);
++  gpu_.dispatch(fft_, irow_, &inverse, kSide, comparisons);
++  gpu_.dispatch(fft_, icol_, &inverse, kSide, comparisons);
++  return hasResult_ = gpu_.submit();
++}
++
++void PhaseSearch::read(std::vector<float>* correlations) const {
++  correlations->clear();
++  if (!hasResult_) return;
++  correlations->resize(size_t(count_ - 1) * kPixels);
++  for (size_t i = 0; i < correlations->size(); ++i)
++    (*correlations)[i] = result_.as<float>()[2 * i];
++}
++
++void PhaseSearch::rank(const float* guides, std::vector<std::vector<PhasePeak>>* candidates) const {
++  candidates->clear();
++  if (!hasResult_ || !guides) return;
++  candidates->resize(count_ - 1);
++  constexpr int side = int(kSide), search = 18, margin = 20;
++  constexpr size_t nPeaks = 6;
++  auto rank_frame = [&](uint32_t k) {
++    std::vector<float> error;
++    const int samples = (side - 2 * margin) / 2;
++    error.reserve(size_t(samples) * samples);
++    const auto cost = [&](const float* moving, float dx, float dy) {
++      error.clear();
++      const int ix = int(std::floor(dx)), iy = int(std::floor(dy));
++      const float fx = dx - ix, fy = dy - iy;
++      // Stagger alternate rows so the sparse samples do not repeat one
++      // column phase across the whole overlap.
++      for (int y = margin; y < side - margin; y += 2) {
++        const float* top = moving + (y + iy) * side + ix;
++        const float* bottom = top + side;
++        const float* ref = guides + y * side;
++        const int first = margin + ((y - margin) / 2 & 1);
++        for (int x = first; x < side - margin; x += 2) {
++          const float a = top[x] + fx * (top[x + 1] - top[x]);
++          const float b = bottom[x] + fx * (bottom[x + 1] - bottom[x]);
++          const float e = ref[x] - (a + fy * (b - a));
++          error.push_back(e);
++        }
++      }
++      auto mid = error.begin() + error.size() / 2;
++      std::nth_element(error.begin(), mid, error.end());
++      const float bias = *mid;
++      for (float& e : error) e = std::abs(e - bias);
++      auto q = error.begin() + error.size() * 4 / 5;
++      std::nth_element(error.begin(), q, error.end());
++      return *q;
++    };
++    const float* plane = result_.as<float>() + size_t(k - 1) * kPixels * 2;
++    const auto corr = [&](int x, int y) {
++      return plane[2 * (((y + side) % side) * side + (x + side) % side)];
++    };
++    std::vector<PhasePeak> peaks;
++    for (int y = -search; y <= search; ++y) {
++      for (int x = -search; x <= search; ++x) {
++        const float center = corr(x, y);
++        if (!(center > 0.0f)) continue;
++        bool best = true;
++        for (int dy = -2; dy <= 2 && best; ++dy)
++          for (int dx = -2; dx <= 2; ++dx)
++            if (corr(x + dx, y + dy) > center) { best = false; break; }
++        if (best) peaks.push_back({float(x), float(y), -center});
++      }
++    }
++    const size_t count = std::min(nPeaks, peaks.size());
++    std::partial_sort(peaks.begin(), peaks.begin() + count, peaks.end(),
++                      [](const auto& a, const auto& b) { return a.cost < b.cost; });
++    peaks.resize(count);
++    if (peaks.empty()) peaks.push_back({0, 0, 0});
++    const float* moving = guides + size_t(k) * kPixels;
++    for (auto& peak : peaks) {
++      PhasePeak best{peak.x, peak.y, std::numeric_limits<float>::infinity()};
++      for (float dy : {-.5f, 0.0f, .5f}) {
++        for (float dx : {-.5f, 0.0f, .5f}) {
++          const float x = peak.x + dx, y = peak.y + dy;
++          const float value = cost(moving, x, y);
++          if (value < best.cost) best = {x, y, value};
++        }
++      }
++      peak = best;
++    }
++    std::sort(peaks.begin(), peaks.end(), [](const auto& a, const auto& b) { return a.cost < b.cost; });
++    (*candidates)[k - 1] = std::move(peaks);
++  };
++  const uint32_t workers = std::min({count_ - 1, 4u, std::max(1u, std::thread::hardware_concurrency() / 2)});
++  auto rank_group = [&](uint32_t first) {
++    for (uint32_t k = first; k < count_; k += workers) rank_frame(k);
++  };
++  std::vector<std::thread> pool;
++  for (uint32_t first = 2; first <= workers; ++first) pool.emplace_back(rank_group, first);
++  rank_group(1);
++  for (auto& thread : pool) thread.join();
++}
++
++}  // namespace lkrl
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_phase.h b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_phase.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f431291146068a0554f5b0ba1842c689b9f638b7
+--- /dev/null
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_phase.h
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include "lkrl_gpu.h"
++
++#include <cstdint>
++#include <vector>
++
++namespace lkrl {
++
++struct PhasePeak {
++  float x, y;  // ref-to-moving displacement in guide pixels
++  float cost;
++};
++
++// Fixed-size batched phase correlation. Output planes use circular indexing;
++// a peak at (dx, dy) means that moving(u + d) matches reference(u).
++// The caller provides a dedicated context for this stage. Construction and
++// destruction delimit its descriptor sets, so benchmark runs can reuse them.
++class PhaseSearch {
++ public:
++  static constexpr uint32_t kSide = 128;
++  static constexpr uint32_t kPixels = kSide * kSide;
++
++  PhaseSearch(Gpu& gpu, uint32_t count);
++  ~PhaseSearch();
++  PhaseSearch(const PhaseSearch&) = delete;
++  PhaseSearch& operator=(const PhaseSearch&) = delete;
++
++  // Guides are contiguous real-valued intensity images. Set windowed only
++  // when the caller has already removed DC and applied the Hann window.
++  bool prepare(const float* guides, bool windowed = false);
++  bool dispatch();
++  void read(std::vector<float>* correlations) const;
++  // Select distinct phase peaks and rank them using the unwindowed guides.
++  // Each frame gets up to six alternatives, best photometric fit first.
++  void rank(const float* guides, std::vector<std::vector<PhasePeak>>* candidates) const;
++
++ private:
++  Gpu& gpu_;
++  uint32_t count_;
++  Pipeline fft_{}, cross_{};
++  Buffer image_{}, a_{}, b_{}, product_{}, result_{}, weights_{};
++  VkDescriptorSet row_{}, col_{}, mul_{}, irow_{}, icol_{};
++  bool ready_ = false;
++  bool hasInput_ = false;
++  bool hasResult_ = false;
++};
++
++}  // namespace lkrl
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_solver.cpp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_solver.cpp
+index c81e0f1d8f5b99ee9e06e763fd42838361b6591c..344759a5448d41e805ddf3c91fc4de3a18f989ba 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_solver.cpp
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/lkrl_solver.cpp
+@@ -11,6 +11,10 @@
+ #include <cstdlib>
+ #include <deque>
+ 
++#ifdef __ANDROID__
++#include <android/log.h>
++#endif
++
+ #include "lkrl_image.h"
+ #include "lkrl_mhc.h"
+ 
+@@ -1053,6 +1057,10 @@ bool LiteSolver::solve(const float* frames, int K, int h, int w, std::vector<flo
+         static const float lim = std::getenv("IRIS26985C_LKRL_RESCUE_LIM") ? float(std::atof(std::getenv("IRIS26985C_LKRL_RESCUE_LIM"))) : 4.0f;
+         static const float snr = std::getenv("IRIS26985C_LKRL_RESCUE_SNR") ? float(std::atof(std::getenv("IRIS26985C_LKRL_RESCUE_SNR"))) : 0.5f;
+         Push pe = q; pe.robk = lim; pe.tau = snr;
++        static const float alias_tolerance = std::getenv("IRIS26985C_LKRL_RESCUE_ALIAS")
++            ? std::clamp(float(std::atof(std::getenv("IRIS26985C_LKRL_RESCUE_ALIAS"))), 0.0f, 16.0f) : 16.0f;
++        // Exposure-normalised residuals need a per-frame noise model before using this test.
++        pe.rpow = s == 2 && !hdr ? alias_tolerance : 0.0f;
+         const uint32_t tx = div_up(uint32_t(w), 16), ty = div_up(uint32_t(h), 16);
+         gpu_->dispatch(rescue_e_, gpu_->set(rescue_e_, {&r, &vm, &y, &s3}), &pe, tx, ty, uint32_t(K));
+         gpu_->dispatch(rescue_apply_, gpu_->set(rescue_apply_, {&s3, rvm ? &wl : &s4, &pb, &db, &wl}), &q, tx, ty, uint32_t(K));   // in place: own sample only
+@@ -1906,10 +1914,49 @@ bool LiteSolver::denoiseDct(const std::vector<float>& fit, int H, int W, const L
+       }
+   gpu_->dispatch(kdyuv_, sc, &d, uint32_t(W / 4 + 15) / 16, uint32_t(H + 15) / 16);
+   if (!gpu_->submit()) return fail("dct submit");
+-  x_out->assign(xb.as<float>(), xb.as<float>() + nHR);
++  // DCT keeps each block's DC component. A large change in a plane's
++  // mean indicates a broken GPU result, even when every sample is finite.
++  const float* filtered = xb.as<float>();
++  const size_t pixels = size_t(H) * W;
++  double before[3]{}, after[3]{};
++  bool sane = true;
++  for (int c = 0; c < 3; ++c) {
++    for (size_t i = c * pixels; i < (c + 1) * pixels; ++i) {
++      before[c] += fit[i];
++      after[c] += filtered[i];
++      sane &= std::isfinite(filtered[i]);
++    }
++    before[c] /= pixels;
++    after[c] /= pixels;
++    sane &= std::abs(after[c] - before[c]) <= 0.003 + 0.10 * std::abs(before[c]);
++  }
++  if (sane && d.k_y2 == 0.0f && d.grain_rel2 == 0.0f) {
++    // Colour-only filtering also preserves the white-balanced luma at each pixel.
++    const auto luma = [&](const float* rgb, size_t i) {
++      return 0.25f * (prm.wb[0] * rgb[i] + prm.wb[2] * rgb[2 * pixels + i]) +
++             0.5f * prm.wb[1] * rgb[pixels + i];
++    };
++    for (size_t i = 0; i < pixels && sane; i += 17) {
++      const float y = luma(fit.data(), i);
++      sane = std::abs(luma(filtered, i) - y) <= 0.001f + 0.01f * std::abs(y);
++    }
++  }
+   st->ms_prior += now_ms() - prior_start;
+-  ++st->prior_calls;
+   ++st->submits;
++  if (!sane) {
++    const char* message = "DCT rejected: RGB means %.4f %.4f %.4f -> %.4f %.4f %.4f, using fitted RGB";
++#ifdef __ANDROID__
++    __android_log_print(ANDROID_LOG_WARN, "RawLensLkr", message,
++                        before[0], before[1], before[2], after[0], after[1], after[2]);
++#else
++    std::fprintf(stderr, message, before[0], before[1], before[2], after[0], after[1], after[2]);
++    std::fputc('\n', stderr);
++#endif
++    *x_out = fit;
++    return true;
++  }
++  x_out->assign(xb.as<float>(), xb.as<float>() + nHR);
++  ++st->prior_calls;
+   return true;
+ }
+ 
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/cdupd.comp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/cdupd.comp
+index b50ca99c4828862f4ccef69376f1ae8f269158a4..eecd8800a601d3e1510aad100eaeab372fd9cf2d 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/cdupd.comp
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/cdupd.comp
+@@ -27,12 +27,6 @@ void main() {
+   float R = z[i], G = z[HW + i], B = z[2 * HW + i];
+   float gR = float(acc[i]) / pc.scale, gG = float(acc[HW + i]) / pc.scale, gB = float(acc[2 * HW + i]) / pc.scale;
+   float cR = float(cov[i]) / pc.dscale, cG = float(cov[HW + i]) / pc.dscale, cB = float(cov[2 * HW + i]) / pc.dscale;
+-  // Near clipping the planes are independent (clipped green samples are not in the data, so R/B
+-  // must not move G there: dark / coloured pixels in highlights).
+-  if (max(R, max(G, B)) > float(pc.K) * 0.01 * pc.clip) {   // pc.K = fallback level in % of clip
+-    zt[i] = R - gR / max(cR + pc.tau, 1e-6); zt[HW + i] = G - gG / max(cG + pc.tau, 1e-6); zt[2 * HW + i] = B - gB / max(cB + pc.tau, 1e-6);
+-    return;
+-  }
+   float be = pc.rpow;
+   float Gn = G - (gG + be * (gR + gB)) / max(cG + be * (cR + cB) + pc.tau, 1e-6);
+   float sig2 = max(pc.a * max(G, 0.0) + pc.b, 1e-12);
+@@ -66,6 +60,14 @@ void main() {
+     if (newCov) { cdb[4 * HW + i] = dR; cdb[5 * HW + i] = dB; }
+     else { dR = cdb[4 * HW + i]; dB = cdb[5 * HW + i]; }
+   }
++  // Populate the coverage cache even for clipped pixels on the first step.
++  // The RGB fallback can bring them below the clipping threshold on a later step.
++  // Near clipping the planes are independent (clipped green samples are not in the data, so R/B
++  // must not move G there: dark / coloured pixels in highlights).
++  if (max(R, max(G, B)) > float(pc.K) * 0.01 * pc.clip) {   // pc.K = fallback level in % of clip
++    zt[i] = R - gR / max(cR + pc.tau, 1e-6); zt[HW + i] = G - gG / max(cG + pc.tau, 1e-6); zt[2 * HW + i] = B - gB / max(cB + pc.tau, 1e-6);
++    return;
++  }
+   float redCoverage = dR / pc.dscale, blueCoverage = dB / pc.dscale;
+   float redDivisor = max(redCoverage + pc.tau * sw, 1e-6);
+   float blueDivisor = max(blueCoverage + pc.tau * sw, 1e-6);
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/phase_cross.comp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/phase_cross.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0314f123f2090b8c4b839976907ff629b14829a4
+--- /dev/null
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/phase_cross.comp
+@@ -0,0 +1,16 @@
++#version 450
++// SPDX-License-Identifier: Apache-2.0
++// Cross-power spectrum conjugate(reference) * moving. Weak frequencies
++// contribute proportionally to their magnitude instead of receiving unit weight.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) readonly buffer Spectrum { vec2 spectrum[]; };
++layout(std430, binding = 1) writeonly buffer Cross { vec2 crossPower[]; };
++
++void main() {
++    uint index = gl_GlobalInvocationID.x;
++    uint frame = gl_WorkGroupID.y + 1u;
++    vec2 a = spectrum[index];
++    vec2 b = spectrum[frame * 16384u + index];
++    vec2 c = vec2(dot(a, b), a.x * b.y - a.y * b.x);
++    crossPower[(frame - 1u) * 16384u + index] = c / (length(c) + 0.0001);
++}
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/phase_fft.comp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/phase_fft.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..835ed00d8f9aa3d49b57e73044b8c96a096b3fee
+--- /dev/null
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/phase_fft.comp
+@@ -0,0 +1,40 @@
++#version 450
++// SPDX-License-Identifier: Apache-2.0
++// A 128-point FFT per workgroup. Writing transposed output lets the next
++// transform read contiguous rows with the same kernel.
++layout(local_size_x = 64) in;
++layout(push_constant) uniform Params { int inverse; } pc;
++layout(std430, binding = 0) readonly buffer Input { vec2 inputPairs[]; };
++layout(std430, binding = 1) writeonly buffer Output { vec2 outputPairs[]; };
++layout(std430, binding = 2) readonly buffer Twiddles { vec2 twiddle[]; };
++
++shared vec2 lane[128];
++
++vec2 multiply(vec2 a, vec2 b) {
++    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
++}
++
++void main() {
++    uint i = gl_LocalInvocationIndex;
++    uint y = gl_WorkGroupID.x;
++    uint offset = gl_WorkGroupID.y * 16384u;
++    uint src = offset + y * 128u;
++    uint j = bitfieldReverse(i) >> 25u;
++    lane[j] = inputPairs[src + i];
++    lane[j + 1u] = inputPairs[src + i + 64u];
++    barrier();
++
++    for (uint step = 1u; step < 128u; step *= 2u) {
++        uint k = i % step;
++        uint p = (i / step) * (step * 2u) + k;
++        vec2 w = twiddle[k * (64u / step)];
++        if (pc.inverse != 0) w.y = -w.y;
++        vec2 a = lane[p], b = multiply(lane[p + step], w);
++        lane[p] = a + b;
++        lane[p + step] = a - b;
++        barrier();
++    }
++    float scale = pc.inverse != 0 ? 1.0 / 128.0 : 1.0;
++    outputPairs[offset + i * 128u + y] = lane[i] * scale;
++    outputPairs[offset + (i + 64u) * 128u + y] = lane[i + 64u] * scale;
++}
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/rcd_start.comp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/rcd_start.comp
+index b621d1961e917a16797b070920cd26b6189bc411..e40ec4143ae94f089d7eeffd489f1fc9f50103eb 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/rcd_start.comp
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/rcd_start.comp
+@@ -58,10 +58,11 @@ float fetchN(ivec2 s) {
+     return tile[s.y - base.y + 4][s.x - base.x + 4];
+ }
+ 
+-// Prior-mode rgb read (imageLoad neither clamps nor mirrors).
+-vec4 rgbAt(ivec2 s) {
+-    return rgbb[idx(mirrorTap(s))];
+-}
++// Modes 2 and 3 read channels produced by earlier dispatches. Keep
++// these accesses scalar so a read cannot overlap a neighbouring write.
++float greenAt(ivec2 s) { return rgbb[idx(mirrorTap(s))].g; }
++float redAt(ivec2 s) { return rgbb[idx(mirrorTap(s))].r; }
++float blueAt(ivec2 s) { return rgbb[idx(mirrorTap(s))].b; }
+ 
+ // Scratch direction read (mode 0 output, mirrored like rgb).
+ vec4 dirAt(ivec2 s) {
+@@ -234,28 +235,26 @@ void main() {
+         // Diagonal gradients over mosaic (tile) + interpolated green.
+         float nw = RCD_EPS + abs(fetchN(ij + ivec2(-1, -1)) - fetchN(ij + ivec2(1, 1)))
+             + abs(fetchN(ij + ivec2(-1, -1)) - fetchN(ij + ivec2(-3, -3)))
+-            + abs(gHere - rgbAt(ij + ivec2(-2, -2)).g);
++            + abs(gHere - greenAt(ij + ivec2(-2, -2)));
+         float ne = RCD_EPS + abs(fetchN(ij + ivec2(1, -1)) - fetchN(ij + ivec2(-1, 1)))
+             + abs(fetchN(ij + ivec2(1, -1)) - fetchN(ij + ivec2(3, -3)))
+-            + abs(gHere - rgbAt(ij + ivec2(2, -2)).g);
++            + abs(gHere - greenAt(ij + ivec2(2, -2)));
+         float sw = RCD_EPS + abs(fetchN(ij + ivec2(1, -1)) - fetchN(ij + ivec2(-1, 1)))
+             + abs(fetchN(ij + ivec2(-1, 1)) - fetchN(ij + ivec2(-3, 3)))
+-            + abs(gHere - rgbAt(ij + ivec2(-2, 2)).g);
++            + abs(gHere - greenAt(ij + ivec2(-2, 2)));
+         float se = RCD_EPS + abs(fetchN(ij + ivec2(-1, -1)) - fetchN(ij + ivec2(1, 1)))
+             + abs(fetchN(ij + ivec2(1, 1)) - fetchN(ij + ivec2(3, 3)))
+-            + abs(gHere - rgbAt(ij + ivec2(2, 2)).g);
++            + abs(gHere - greenAt(ij + ivec2(2, 2)));
+         // Diagonal color differences (opp mosaic minus green).
+-        float nwE = fetchN(ij + ivec2(-1, -1)) - rgbAt(ij + ivec2(-1, -1)).g;
+-        float neE = fetchN(ij + ivec2(1, -1)) - rgbAt(ij + ivec2(1, -1)).g;
+-        float swE = fetchN(ij + ivec2(-1, 1)) - rgbAt(ij + ivec2(-1, 1)).g;
+-        float seE = fetchN(ij + ivec2(1, 1)) - rgbAt(ij + ivec2(1, 1)).g;
++        float nwE = fetchN(ij + ivec2(-1, -1)) - greenAt(ij + ivec2(-1, -1));
++        float neE = fetchN(ij + ivec2(1, -1)) - greenAt(ij + ivec2(1, -1));
++        float swE = fetchN(ij + ivec2(-1, 1)) - greenAt(ij + ivec2(-1, 1));
++        float seE = fetchN(ij + ivec2(1, 1)) - greenAt(ij + ivec2(1, 1));
+         float pEst = (nw * seE + se * nwE) / (nw + se);
+         float qEst = (ne * swE + sw * neE) / (ne + sw);
+-        vec4 px = rgbb[idx(ij)];
+-        // Select, not px[opp]: a dynamic vector index put px on the stack.
+         float est = gHere + intp(pqDisc, qEst, pEst);
+-        if (opp == 0) px.r = est; else px.b = est;
+-        RST(ij, px);
++        if (opp == 0) rgbb[idx(ij)].r = est;
++        else rgbb[idx(ij)].b = est;
+         return;
+     }
+     // RT 4.3: R/B at green sites, red then blue (sequential keeps live
+@@ -266,25 +265,24 @@ void main() {
+         dirAt(ij + ivec2(-1, -1)).r, dirAt(ij + ivec2(1, -1)).r,
+         dirAt(ij + ivec2(-1, 1)).r, dirAt(ij + ivec2(1, 1)).r);
+     float rgb1 = rgbb[idx(ij)].g;
+-    float n1 = RCD_EPS + abs(rgb1 - rgbAt(ij + ivec2(0, -2)).g);
+-    float s1 = RCD_EPS + abs(rgb1 - rgbAt(ij + ivec2(0, 2)).g);
+-    float w1 = RCD_EPS + abs(rgb1 - rgbAt(ij + ivec2(-2, 0)).g);
+-    float e1 = RCD_EPS + abs(rgb1 - rgbAt(ij + ivec2(2, 0)).g);
+-    float gN = rgbAt(ij + ivec2(0, -1)).g;
+-    float gS = rgbAt(ij + ivec2(0, 1)).g;
+-    float gW = rgbAt(ij + ivec2(-1, 0)).g;
+-    float gE = rgbAt(ij + ivec2(1, 0)).g;
+-    vec4 px = rgbb[idx(ij)];
++    float n1 = RCD_EPS + abs(rgb1 - greenAt(ij + ivec2(0, -2)));
++    float s1 = RCD_EPS + abs(rgb1 - greenAt(ij + ivec2(0, 2)));
++    float w1 = RCD_EPS + abs(rgb1 - greenAt(ij + ivec2(-2, 0)));
++    float e1 = RCD_EPS + abs(rgb1 - greenAt(ij + ivec2(2, 0)));
++    float gN = greenAt(ij + ivec2(0, -1));
++    float gS = greenAt(ij + ivec2(0, 1));
++    float gW = greenAt(ij + ivec2(-1, 0));
++    float gE = greenAt(ij + ivec2(1, 0));
+     // c = 0 (red): cardinals +-1 are mosaic (tile), +-3 mode-2 (image).
+     {
+-        float cN = (colorAt(ij + ivec2(0, -1)) == 0) ? fetchN(ij + ivec2(0, -1)) : rgbAt(ij + ivec2(0, -1)).r;
+-        float cS = (colorAt(ij + ivec2(0, 1)) == 0) ? fetchN(ij + ivec2(0, 1)) : rgbAt(ij + ivec2(0, 1)).r;
+-        float cW = (colorAt(ij + ivec2(-1, 0)) == 0) ? fetchN(ij + ivec2(-1, 0)) : rgbAt(ij + ivec2(-1, 0)).r;
+-        float cE = (colorAt(ij + ivec2(1, 0)) == 0) ? fetchN(ij + ivec2(1, 0)) : rgbAt(ij + ivec2(1, 0)).r;
+-        float cN3 = (colorAt(ij + ivec2(0, -3)) == 0) ? fetchN(ij + ivec2(0, -3)) : rgbAt(ij + ivec2(0, -3)).r;
+-        float cS3 = (colorAt(ij + ivec2(0, 3)) == 0) ? fetchN(ij + ivec2(0, 3)) : rgbAt(ij + ivec2(0, 3)).r;
+-        float cW3 = (colorAt(ij + ivec2(-3, 0)) == 0) ? fetchN(ij + ivec2(-3, 0)) : rgbAt(ij + ivec2(-3, 0)).r;
+-        float cE3 = (colorAt(ij + ivec2(3, 0)) == 0) ? fetchN(ij + ivec2(3, 0)) : rgbAt(ij + ivec2(3, 0)).r;
++        float cN = (colorAt(ij + ivec2(0, -1)) == 0) ? fetchN(ij + ivec2(0, -1)) : redAt(ij + ivec2(0, -1));
++        float cS = (colorAt(ij + ivec2(0, 1)) == 0) ? fetchN(ij + ivec2(0, 1)) : redAt(ij + ivec2(0, 1));
++        float cW = (colorAt(ij + ivec2(-1, 0)) == 0) ? fetchN(ij + ivec2(-1, 0)) : redAt(ij + ivec2(-1, 0));
++        float cE = (colorAt(ij + ivec2(1, 0)) == 0) ? fetchN(ij + ivec2(1, 0)) : redAt(ij + ivec2(1, 0));
++        float cN3 = (colorAt(ij + ivec2(0, -3)) == 0) ? fetchN(ij + ivec2(0, -3)) : redAt(ij + ivec2(0, -3));
++        float cS3 = (colorAt(ij + ivec2(0, 3)) == 0) ? fetchN(ij + ivec2(0, 3)) : redAt(ij + ivec2(0, 3));
++        float cW3 = (colorAt(ij + ivec2(-3, 0)) == 0) ? fetchN(ij + ivec2(-3, 0)) : redAt(ij + ivec2(-3, 0));
++        float cE3 = (colorAt(ij + ivec2(3, 0)) == 0) ? fetchN(ij + ivec2(3, 0)) : redAt(ij + ivec2(3, 0));
+         float sn = abs(cN - cS), ew = abs(cW - cE);
+         float nG = n1 + sn + abs(cN - cN3);
+         float sG = s1 + sn + abs(cS - cS3);
+@@ -292,18 +290,18 @@ void main() {
+         float eG = e1 + ew + abs(cE - cE3);
+         float vEst = (nG * (cS - gS) + sG * (cN - gN)) / (nG + sG);
+         float hEst = (eG * (cW - gW) + wG * (cE - gE)) / (eG + wG);
+-        px.r = rgb1 + intp(vhDisc, hEst, vEst);
++        rgbb[idx(ij)].r = rgb1 + intp(vhDisc, hEst, vEst);
+     }
+     // c = 2 (blue): same with mosaic/blue selection.
+     {
+-        float cN = (colorAt(ij + ivec2(0, -1)) == 2) ? fetchN(ij + ivec2(0, -1)) : rgbAt(ij + ivec2(0, -1)).b;
+-        float cS = (colorAt(ij + ivec2(0, 1)) == 2) ? fetchN(ij + ivec2(0, 1)) : rgbAt(ij + ivec2(0, 1)).b;
+-        float cW = (colorAt(ij + ivec2(-1, 0)) == 2) ? fetchN(ij + ivec2(-1, 0)) : rgbAt(ij + ivec2(-1, 0)).b;
+-        float cE = (colorAt(ij + ivec2(1, 0)) == 2) ? fetchN(ij + ivec2(1, 0)) : rgbAt(ij + ivec2(1, 0)).b;
+-        float cN3 = (colorAt(ij + ivec2(0, -3)) == 2) ? fetchN(ij + ivec2(0, -3)) : rgbAt(ij + ivec2(0, -3)).b;
+-        float cS3 = (colorAt(ij + ivec2(0, 3)) == 2) ? fetchN(ij + ivec2(0, 3)) : rgbAt(ij + ivec2(0, 3)).b;
+-        float cW3 = (colorAt(ij + ivec2(-3, 0)) == 2) ? fetchN(ij + ivec2(-3, 0)) : rgbAt(ij + ivec2(-3, 0)).b;
+-        float cE3 = (colorAt(ij + ivec2(3, 0)) == 2) ? fetchN(ij + ivec2(3, 0)) : rgbAt(ij + ivec2(3, 0)).b;
++        float cN = (colorAt(ij + ivec2(0, -1)) == 2) ? fetchN(ij + ivec2(0, -1)) : blueAt(ij + ivec2(0, -1));
++        float cS = (colorAt(ij + ivec2(0, 1)) == 2) ? fetchN(ij + ivec2(0, 1)) : blueAt(ij + ivec2(0, 1));
++        float cW = (colorAt(ij + ivec2(-1, 0)) == 2) ? fetchN(ij + ivec2(-1, 0)) : blueAt(ij + ivec2(-1, 0));
++        float cE = (colorAt(ij + ivec2(1, 0)) == 2) ? fetchN(ij + ivec2(1, 0)) : blueAt(ij + ivec2(1, 0));
++        float cN3 = (colorAt(ij + ivec2(0, -3)) == 2) ? fetchN(ij + ivec2(0, -3)) : blueAt(ij + ivec2(0, -3));
++        float cS3 = (colorAt(ij + ivec2(0, 3)) == 2) ? fetchN(ij + ivec2(0, 3)) : blueAt(ij + ivec2(0, 3));
++        float cW3 = (colorAt(ij + ivec2(-3, 0)) == 2) ? fetchN(ij + ivec2(-3, 0)) : blueAt(ij + ivec2(-3, 0));
++        float cE3 = (colorAt(ij + ivec2(3, 0)) == 2) ? fetchN(ij + ivec2(3, 0)) : blueAt(ij + ivec2(3, 0));
+         float sn = abs(cN - cS), ew = abs(cW - cE);
+         float nG = n1 + sn + abs(cN - cN3);
+         float sG = s1 + sn + abs(cS - cS3);
+@@ -311,7 +309,6 @@ void main() {
+         float eG = e1 + ew + abs(cE - cE3);
+         float vEst = (nG * (cS - gS) + sG * (cN - gN)) / (nG + sG);
+         float hEst = (eG * (cW - gW) + wG * (cE - gE)) / (eG + wG);
+-        px.b = rgb1 + intp(vhDisc, hEst, vEst);
++        rgbb[idx(ij)].b = rgb1 + intp(vhDisc, hEst, vEst);
+     }
+-    RST(ij, px);
+ }
+diff --git a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/rescue_e.comp b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/rescue_e.comp
+index f83bd8efa4069a833f6ecad6fab09b438b8d673c..917be4f14bd53574daa13503b4bc08f57890de2d 100644
+--- a/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/rescue_e.comp
++++ b/app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp/shaders/rescue_e.comp
+@@ -3,10 +3,10 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // Rejection rescue, pass 1: support of each LR sample by a 1x merge made WITHOUT rejection (r = y - U z, vm validity).
+ // Over 5x5 samples: residual energy against the noise model (e = sum r^2 / (dof sum (a y + b)), dof = 1 - 3/K: the merge
+-// fitted the samples it is tested on) and the texture's own variance per Bayer channel against that noise. Static aliased
+-// texture (perforated panels, railings) is explained to within noise; a moving subject is not; texture below the noise
+-// cannot be judged (night motion), so it gets no support.
+-// support = clamp(2 - e / robk)^2 * clamp((var - noise) / (tau noise) - 1), robk = limit, tau = SNR gate (0: off).
++// fitted the samples it is tested on). Texture below the noise floor gets no support.
++// For 2x equal-exposure fusion, rpow enables extra model-error tolerance when the
++// raw residual oscillates at Bayer scale and the signed patch residual stays small.
++// robk is the energy limit and tau sets the minimum texture SNR.
+ #include "lite_common.glsl"
+ layout(local_size_x = 16, local_size_y = 16) in;
+ layout(std430, binding = 0) readonly buffer R { float r[]; };
+@@ -16,7 +16,7 @@ float yv(int o) { vec2 v = unpackHalf2x16(yh[o >> 1]); return (o & 1) != 0 ? v.y
+ layout(std430, binding = 3) writeonly buffer S { float sup[]; };
+ 
+ const int P = 20;   // 16 + 2 x 2 halo
+-shared vec4 tile[P * P];   // r^2, noise variance, y, valid
++shared vec4 tile[P * P];   // signed residual, noise variance, y, valid
+ 
+ void main() {
+   ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - 2;
+@@ -26,14 +26,14 @@ void main() {
+     vec4 v = vec4(0.0);
+     if (q.x >= 0 && q.y >= 0 && q.x < pc.w && q.y < pc.h) {
+       int o = base + q.y * pc.w + q.x;
+-      if (vm[o] > 0.5) { float y = yv(o); v = vec4(r[o] * r[o], pc.a * max(y, 0.0) + pc.b, y, 1.0); }
++      if (vm[o] > 0.5) { float y = yv(o); v = vec4(r[o], pc.a * max(y, 0.0) + pc.b, y, 1.0); }
+     }
+     tile[t] = v;
+   }
+   barrier();
+   int j = int(gl_GlobalInvocationID.x), i = int(gl_GlobalInvocationID.y);
+   if (j >= pc.w || i >= pc.h) return;
+-  float se = 0.0, sn = 0.0, n = 0.0;
++  float se = 0.0, sn = 0.0, n = 0.0, sr = 0.0;
+   // A tap's Bayer channel depends only on its parity: accumulate (sum y, sum y^2, count) per parity class
+   // (row dy, column dx), even columns 0 2 4 / odd 1 3, then map classes to channels.
+   vec3 e0 = vec3(0.0), o0 = vec3(0.0), e1 = vec3(0.0), o1 = vec3(0.0);
+@@ -44,7 +44,7 @@ void main() {
+     vec3 ev = vec3(0.0), od = vec3(0.0);
+     for (int dx = 0; dx < rows; ++dx) {
+       vec4 v = tile[t + dx];
+-      se += v.x; sn += v.y; n += v.w;
++      se += v.x * v.x; sr += v.x; sn += v.y; n += v.w;
+       vec3 c = vec3(v.z, v.z * v.z, 1.0) * v.w;
+       if ((dx & 1) == 0) ev += c; else od += c;
+     }
+@@ -61,7 +61,35 @@ void main() {
+     if (rr.z > 1.5) var += max(rr.y - rr.x * rr.x / rr.z, 0.0);
+     if (gg.z > 1.5) var += max(gg.y - gg.x * gg.x / gg.z, 0.0);
+     if (bb.z > 1.5) var += max(bb.y - bb.x * bb.x / bb.z, 0.0);
+-    float e = se / max((1.0 - 3.0 / float(pc.K)) * sn, 1e-12);
++    float dof = 1.0 - 3.0 / float(pc.K);
++    float e = se / max(dof * sn, 1e-12);
++    // The native-resolution probe cannot reproduce every phase of a near-Nyquist
++    // pattern. Alternating residuals cancel in 2x2 sums. A subject displacement
++    // can cancel over the whole patch too, so also check the shorter-range sums.
++    if (pc.rpow > 0.0 && e > pc.robk) {
++      float qe = 0.0, raw = 0.0;
++      int quads = 0;
++      for (int dy = 0; dy < rows - 1; ++dy) {
++        for (int dx = 0; dx < rows - 1; ++dx) {
++          int t = (l.y + dy) * P + l.x + dx;
++          vec4 a = tile[t], b = tile[t + 1], c = tile[t + P], d = tile[t + P + 1];
++          if (a.w + b.w + c.w + d.w < 4.0) continue;
++          float rsum = a.x + b.x + c.x + d.x;
++          qe += rsum * rsum;
++          vec4 residuals = vec4(a.x, b.x, c.x, d.x);
++          raw += dot(residuals, residuals);
++          ++quads;
++        }
++      }
++      if (quads >= 8) {
++        // Compare patch-mean error with its noise and a small fraction of local
++        // texture variance. Fully coherent residuals have quadEnergyRatio = 4.
++        float meanEnergy = sr * sr / max(dof * sn + 0.04 * n * var, 1e-12);
++        float quadEnergyRatio = qe / max(raw, 1e-12);
++        float alias = 1.0 - smoothstep(0.9, 2.25, quadEnergyRatio);
++        e = min(e, max(meanEnergy, e / (1.0 + pc.rpow * alias)));
++      }
++    }
+     float t = clamp(2.0 - e / pc.robk, 0.0, 1.0);
+     if (pc.tau > 0.0) t = min(t, clamp((var - sn) / max(pc.tau * sn, 1e-12) - 1.0, 0.0, 1.0));
+     s = t * t;
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+index bd82283f7169d2c0bcfa6109606ede6d4dacbc3c..3911141f52a80461879137bf4805d486c6d45d7c 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+@@ -305,7 +305,8 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+                 embeddedPlan.toneCurveLut == null) {
+                 "Experiment C original Pro Sabre must never apply a film/look/profile LUT"
+             }
+-            val sharpenTuning = PhotonSharpenTuning.DEFAULT.copy(amount = transaction.sharpenBands,
++            val sharpenTuning = (if (photo1291) PhotonSharpenTuning.PHOTO_27007 else PhotonSharpenTuning.DEFAULT)
++                .copy(amount = transaction.sharpenBands,
+                 contrast27003 = transaction.contrast27003)
+             PLog.i(tag, "IRIS_26982_C_MGC_SHARPEN physical=${burst.physicalCameraId} " +
+                 "band0=${transaction.sharpenBands.band0} band1=${transaction.sharpenBands.band1} " +
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/PhotonSharpenTuning.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/PhotonSharpenTuning.kt
+index 70912b06210c63453454c7dee622d6a5f9f85c1e..fead4e5520c0399ff39182c9379bff1c1a70ac2b 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/PhotonSharpenTuning.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/PhotonSharpenTuning.kt
+@@ -13,6 +13,7 @@ data class PhotonSharpenTuning(
+     val nodes: List<PhotonSharpenSnrNode>,
+     val amount: PhotonSharpenBands = PhotonSharpenBands(),
+     val contrast27003: PhotonSharpenContrast27003 = PhotonSharpenContrast27003(),
++    val adaptiveMaster27007: Boolean = false,
+ ) {
+     init {
+         require(nodes.isNotEmpty()) { "Sharpen tuning needs at least one SNR node" }
+@@ -47,6 +48,33 @@ data class PhotonSharpenTuning(
+                     band2 = PhotonSharpenCurve(lowContrastInput = .02f, lowContrastGain = 1f, mainContrastGain = 1.4f)),
+             ),
+         )
++
++        /** bjzhou bfb9adbd actual executable SNR table, not its inconsistent docs. */
++        val PHOTO_27007 = PhotonSharpenTuning(
++            adaptiveMaster27007 = true,
++            nodes = listOf(
++                PhotonSharpenSnrNode(5f,
++                    band0 = PhotonSharpenCurve(lowContrastInput = .02f, lowContrastGain = 1f, mainContrastGain = 1.6f),
++                    band1 = PhotonSharpenCurve(lowContrastInput = .03f, lowContrastGain = 1f, mainContrastGain = 1.8f),
++                    band2 = PhotonSharpenCurve(lowContrastInput = .02f, lowContrastGain = 1f, mainContrastGain = 1.2f)),
++                PhotonSharpenSnrNode(10f,
++                    band0 = PhotonSharpenCurve(lowContrastInput = .01f, lowContrastGain = 1.25f, mainContrastGain = 2.5f),
++                    band1 = PhotonSharpenCurve(lowContrastInput = .03f, lowContrastGain = 1.2f, mainContrastGain = 2.2f),
++                    band2 = PhotonSharpenCurve(lowContrastInput = .02f, lowContrastGain = 1f, mainContrastGain = 1.3f)),
++                PhotonSharpenSnrNode(20f,
++                    band0 = PhotonSharpenCurve(lowContrastInput = .01f, lowContrastGain = 1.6f, mainContrastGain = 3.2f),
++                    band1 = PhotonSharpenCurve(lowContrastInput = .03f, lowContrastGain = 1.4f, mainContrastGain = 2.6f),
++                    band2 = PhotonSharpenCurve(lowContrastInput = .02f, lowContrastGain = 1f, mainContrastGain = 1.4f)),
++                PhotonSharpenSnrNode(40f,
++                    band0 = PhotonSharpenCurve(lowContrastInput = .008f, lowContrastGain = 2.6f, mainContrastGain = 5.2f),
++                    band1 = PhotonSharpenCurve(lowContrastInput = .02f, lowContrastGain = 1.15f, mainContrastGain = 2.1f),
++                    band2 = PhotonSharpenCurve(lowContrastInput = .02f, lowContrastGain = 1f, mainContrastGain = 1.4f)),
++                PhotonSharpenSnrNode(80f,
++                    band0 = PhotonSharpenCurve(lowContrastInput = .008f, lowContrastGain = 2.35f, mainContrastGain = 4.7f),
++                    band1 = PhotonSharpenCurve(lowContrastInput = .02f, lowContrastGain = 1.15f, mainContrastGain = 2.1f),
++                    band2 = PhotonSharpenCurve(lowContrastInput = .02f, lowContrastGain = 1f, mainContrastGain = 1.4f)),
++            ),
++        )
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpen.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpen.kt
+index 1eae6b27741688e2439552ef83feed41fffc6f5d..7303d6615153cac0e4440af42038582c38560a87 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpen.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpen.kt
+@@ -9,16 +9,16 @@ internal class MgcSharpen {
+     private val sharpen = GlesMgcSharpen()
+ 
+     fun render(sourceTexture: Int, targetTexture: Int, width: Int, height: Int,
+-               snr: Float, attenuation: Float,
++               snr: Float, curveStrength: Float, haloSuppression: Float,
+                tuning: PhotonSharpenTuning = PhotonCoreImagingTuning.sharpen) {
+         require(width > 0 && height > 0 && snr.isFinite() && snr >= 0f)
+-        require(attenuation.isFinite() && attenuation >= 0f)
+-        val curves = MgcSharpenCurveBuilder.build(snr, tuning)
++        require(haloSuppression.isFinite() && haloSuppression >= 0f)
++        val curves = MgcSharpenCurveBuilder.build(snr, tuning, curveStrength)
+         if (guided.isPrepared) {
+-            guided.render(sourceTexture, targetTexture, width, height, attenuation, curves.points)
++            guided.render(sourceTexture, targetTexture, width, height, haloSuppression, curves.points)
+             return
+         }
+-        sharpen.render(sourceTexture, targetTexture, width, height, curves.points, attenuation)
++        sharpen.render(sourceTexture, targetTexture, width, height, curves.points, haloSuppression)
+     }
+ 
+     fun releaseBuffers() {
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpenCurveBuilder.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpenCurveBuilder.kt
+index 6f6929dce83cf58092ecd37108e1ac36b9d16f86..036b2068eb26301b67c0d6f670559147ea311986 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpenCurveBuilder.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpenCurveBuilder.kt
+@@ -15,7 +15,8 @@ internal object MgcSharpenCurveBuilder {
+             get() = (0..2).map { points[17 + 5 * it] / points[2 + 5 * it] }
+     }
+ 
+-    fun build(snr: Float, tuning: PhotonSharpenTuning): Selection {
++    fun build(snr: Float, tuning: PhotonSharpenTuning, curveStrength: Float = 1f): Selection {
++        require(curveStrength.isFinite() && curveStrength in 0f..2f)
+         require(snr.isFinite() && snr >= 0f)
+         val nodes = tuning.nodes
+         // Revalidate the list at the boundary: callers may have supplied a mutable List.
+@@ -31,7 +32,7 @@ internal object MgcSharpenCurveBuilder {
+         for (band in 0..2) {
+             val a = points(lower[band])
+             val b = points(upper[band])
+-            val amount = tuning.amount[band]
++            val amount = tuning.amount[band] * curveStrength
+             for (point in 0..4) {
+                 // Interpolate actual x/y points, never gains or an amount-scaled SNR fraction.
+                 val x = a[point] * (1f - t) + b[point] * t
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+index 297d0b7f850d9aed836981d2cbd6d8353adaf719..1421eec57dbb5df18c843ad8d3130e3d3ec191e3 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+@@ -6998,15 +6998,16 @@ class RawDemosaicProcessor {
+         stackCompletionTimeline: GpuStackCompletionTimeline? = null,
+         photonSharpenTuning: PhotonSharpenTuning = PhotonCoreImagingTuning.sharpen,
+     ) {
+-        val sliderValue = RawSharpeningDefaults.normalize(sharpeningValue)
+-        val algorithmStrength = RawSharpeningDefaults.toMgcStrength(sliderValue)
++        val adaptiveMaster = photonSharpenTuning.adaptiveMaster27007
++        val curveStrength = if (adaptiveMaster) RawSharpeningDefaults.toMgcCurveStrength27007(sharpeningValue) else 1f
++        val legacyStrength = if (adaptiveMaster) 1f else RawSharpeningDefaults.toMgcStrength(sharpeningValue)
+         val runtimeAttenuation = metadata.mgcSharpenAttenuationScale?.also { attenuation ->
+             check(attenuation.isFinite() && attenuation >= 0f) {
+-                "MGC sharpen attenuation is invalid: $attenuation"
++                "MGC sharpen halo bound is invalid: $attenuation"
+             }
+         } ?: 1f
+-        val effectiveStrength = algorithmStrength * runtimeAttenuation
+-        if (effectiveStrength <= 0f && !mgcSharpen.guided.isPrepared) {
++        val haloSuppression = legacyStrength * runtimeAttenuation
++        if ((if (adaptiveMaster) curveStrength == 0f else haloSuppression <= 0f) && !mgcSharpen.guided.isPrepared) {
+             renderSharpenPass(metadata, 0f, inputTextureId)
+             return
+         }
+@@ -7022,7 +7023,8 @@ class RawDemosaicProcessor {
+             width = metadata.width,
+             height = metadata.height,
+             snr = snr,
+-            attenuation = effectiveStrength,
++            curveStrength = curveStrength,
++            haloSuppression = haloSuppression,
+             tuning = photonSharpenTuning,
+         )
+     }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSharpeningDefaults.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSharpeningDefaults.kt
+index f7cc9b2a60612a004f5bf5339929f1eec3cea0c2..f6c6621bddda362995461b6f986e22c8c9970ab2 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSharpeningDefaults.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSharpeningDefaults.kt
+@@ -14,6 +14,15 @@ object RawSharpeningDefaults {
+     /** MGC: the default UI value is unity, so 0/.4/1 map to 0/1/2.5. */
+     fun toMgcStrength(value: Float): Float = normalize(value) / DEFAULT_STRENGTH
+ 
++    /** Iris persisted 0..1 master; preserve former .4 unity anchor and .2 -> .5 nominal
++     * strength, while mapping the full upper range monotonically to the donor's 2.0 limit.
++     * No changes to UI, saved values, or the legacy helper. */
++    fun toMgcCurveStrength27007(value: Float): Float {
++        val slider = normalize(value)
++        return if (slider <= DEFAULT_STRENGTH) slider / DEFAULT_STRENGTH
++        else 1f + (slider - DEFAULT_STRENGTH) / (1f - DEFAULT_STRENGTH)
++    }
++
+     /** Maps the persisted/UI 0..1 control onto the legacy GLES USM 0..2 domain. */
+     fun toAlgorithmStrength(value: Float): Float =
+         normalize(value) * ALGORITHM_STRENGTH_SCALE
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris26981CExposureTracking.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris26981CExposureTracking.java
+index 1619be92646576e665ae0d8803cab474e71a0387..83f47a4fe70029ddd73c1bb4918b990fdfc39535 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris26981CExposureTracking.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris26981CExposureTracking.java
+@@ -11,6 +11,8 @@ public final class Iris26981CExposureTracking {
+     private boolean decided;
+     private Integer userBaseComp;
+     private static final float RETARGET_DEADBAND_EV = .30f;
++    // Live AE only: never round a requested protection above the user-approved limit.
++    private static final float LIVE_PROTECTION_MAX_EV = .35f;
+     private long autoTs, firstAutoTs, probeTs, lastShutter;
+     private int lastIso, stableVotes, sceneVotes;
+     private int clipVotes, sceneDirection;
+@@ -47,11 +49,12 @@ public final class Iris26981CExposureTracking {
+         if(ts<=0L || ts<=liveSampleTs || (liveSampleTs!=0L && ts-liveSampleTs<120_000_000L)) return false;
+         liveSampleTs=ts;return true;
+     }
+-    /** Continuous negative-only AE bias. Attack on measured clipping, release when
+-     * measured highlight headroom is sufficient to add a quantized step. No scene
+-     * detector or requirement that a telephoto scene remain still for 480 ms.
+-     * Do not sum repeated votes before the new request has actually taken effect.
+-     * Searching AE needs additional release evidence except for proved large highlight headroom. */
++    /** Continuous HAL AE with one non-cumulative protective bias per episode.
++     * Limit the first bounded attack to 0.35 EV, including HAL step quantization. Residual clipping after that
++     * request is not another demand. Release the entire offset only when the
++     * projected unprotected highlight signal has sufficient headroom, never in
++     * visible compensation steps. Lens/touch/user EV resets remain independent.
++     * The HAL continues adapting shutter/ISO in both states. */
+     public boolean observeLive27006(long ts,float demand,float high,float clipped,int appliedComp,
+             float step,int user,int lo,int hi,boolean searching) {
+         if(ts<=liveVoteTs || ts<=0L || !Float.isFinite(demand)||!Float.isFinite(high)||
+@@ -64,8 +67,12 @@ public final class Iris26981CExposureTracking {
+             liveBrightVotes=liveReleaseVotes=0;liveBrightSince=liveReleaseSince=0L;
+         }
+         liveVoteTs=ts;
+-        final boolean bright=demand>=.08f && (clipped>=.002f || high>=.94f);
+-        final boolean release=demand<=.03f && clipped<.0005f && high*Math.pow(2.0,step)<=.88;
++        final int offset=Math.max(0,user-before);
++        final boolean bright=offset==0 && demand>=.08f && (clipped>=.002f || high>=.94f);
++        // Project the entire return to the user's base, not only the next step.
++        // Use double precision for the exponent and the existing headroom margin.
++        final boolean release=offset>0 && demand<=.03f && clipped<.0005f &&
++                high*Math.pow(2.0,(double)offset*step)<=.88;
+         final boolean strongRelease=release && high<=.35f;
+         if(bright) {
+             if(liveBrightVotes==0) liveBrightSince=ts;
+@@ -75,22 +82,16 @@ public final class Iris26981CExposureTracking {
+             if(liveReleaseVotes==0) liveReleaseSince=ts;
+             liveReleaseVotes=Math.min(4,liveReleaseVotes+1);
+         } else { liveReleaseVotes=0;liveReleaseSince=0L; }
+-        // Up to half an EV per confirmed retarget (or the smallest available
+-        // hardware step). Release requires projected headroom, not a scene gate.
+-        // Very dark evidence can release during SEARCHING, preventing permanent
+-        // underexposure on vendors that rarely report CONVERGED.
+-        int offset=Math.max(0,user-before);
+-        int maxOffset=Math.min(Math.max(0,user-lo),(int)Math.floor(1.50f/step+1e-4f));
+-        int batch=Math.max(1,(int)Math.floor(.50f/step+1e-4f));
++        int maxOffset=Math.min(Math.max(0,user-lo),(int)Math.floor((double)LIVE_PROTECTION_MAX_EV/step));
++        // A device with a coarser minimum EV step gets no protective bias.
++        // Its normal HAL AE remains active; never force one oversized step.
+         int next=offset;
+-        if(liveBrightVotes>=2 && ts-liveBrightSince>=120_000_000L) {
+-            int attack=Math.max(1,Math.min(batch,(int)Math.ceil(demand/step)));
+-            next=Math.min(maxOffset,offset+attack);
++        if(bright && liveBrightVotes>=2 && ts-liveBrightSince>=120_000_000L) {
++            int attack=Math.max(1,(int)Math.ceil(demand/step));
++            next=Math.min(maxOffset,attack); // absolute first correction; never add residual demand
+         } else if((strongRelease && liveReleaseVotes>=2 && ts-liveReleaseSince>=120_000_000L) ||
+                 (liveReleaseVotes>=(searching?4:3) && ts-liveReleaseSince>=(searching?360_000_000L:240_000_000L))) {
+-            int allowed=Math.min(batch,offset);
+-            while(allowed>0 && high*Math.pow(2.0,allowed*step)>.88) allowed--;
+-            next=offset-allowed;
++            next=0; // direct return to user/HAL target; no partial release staircase
+         }
+         if(next==offset) return false;
+         protectionEv=next*step;decided=true;
+diff --git a/app/version.properties b/app/version.properties
+index ab9b74509349a6daf30ecdbb6cf660ed47289294..3314323a01707dd000dbb093a062ceebaa2cb806 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727006
+-VERSION_BUILD=27006
++VERSION_NAME=0.9727007
++VERSION_BUILD=27007
