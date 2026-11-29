@@ -1,0 +1,469 @@
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index f793028c4aa0891519845a221a8851fb8d9d0415..a7ca4aaa4bc753c0db3e9f2d56fd3038a715e400 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -355,31 +355,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 android.os.SystemClock.elapsedRealtime()-witness.observedMs>2000L ||
+                 !iris26996CSameRequestGeometry(witness.total.getRequest(),current) ||
+                 iris26996CPhysicalMeter(witness.total)==null) return null;
+-        if(!night && iris27006CAutomatic()) {
+-            if(witness.total.getRequest()!=current || android.os.SystemClock.elapsedRealtime()-witness.observedMs>750L) return null;
+-            // Prefer a near-current exact RAW witness of the same exposure/crop/focus.
+-            // Continuous AE need not wait for a stable manual group at shutter.
+-            final CaptureResult measured=iris26996CPhysicalMeter(witness.total);
+-            final Long ts=measured==null?null:measured.get(CaptureResult.SENSOR_TIMESTAMP);
+-            if(ts!=null) synchronized(mZslBufferLock) {
+-                TotalCaptureResult best=null;long bestTs=0L;
+-                for(Image image:mIris26975CZslRingBuffer) {
+-                    long sampleTs=image.getTimestamp();
+-                    if(sampleTs<=bestTs || sampleTs>ts || ts-sampleTs>150_000_000L) continue;
+-                    TotalCaptureResult total=mIris26975CZslResultMap.get(sampleTs);
+-                    final CaptureResult sample=iris26976CPhysicalPreview(total);
+-                    if(sample==null || total.getRequest()!=current ||
+-                            !java.util.Objects.equals(sample.get(CaptureResult.SENSOR_TIMESTAMP),sampleTs) ||
+-                            !java.util.Objects.equals(sample.get(CaptureResult.SENSOR_EXPOSURE_TIME),measured.get(CaptureResult.SENSOR_EXPOSURE_TIME)) ||
+-                            !java.util.Objects.equals(sample.get(CaptureResult.SENSOR_SENSITIVITY),measured.get(CaptureResult.SENSOR_SENSITIVITY)) ||
+-                            !java.util.Objects.equals(sample.get(CaptureResult.SCALER_CROP_REGION),measured.get(CaptureResult.SCALER_CROP_REGION)) ||
+-                            !java.util.Objects.equals(sample.get(CaptureResult.LENS_FOCUS_DISTANCE),measured.get(CaptureResult.LENS_FOCUS_DISTANCE)) ||
+-                            (android.os.Build.VERSION.SDK_INT>=30 && !java.util.Objects.equals(sample.get(CaptureResult.CONTROL_ZOOM_RATIO),measured.get(CaptureResult.CONTROL_ZOOM_RATIO)))) continue;
+-                    best=total;bestTs=sampleTs;
+-                }
+-                if(best!=null) return best;
+-            }
+-        }
+         return witness.total;
+     }
+     private static final class Iris26997COnMeter {
+@@ -434,8 +409,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private boolean mIris26988CKeepTapAnchor; // only during the exact accepted protection request
+     public CaptureRequest iris26988CDisplaySampleOwner(long timestampNs) {
+         final CaptureRequest owner=mIris26975CProvenRawPreviewRequest;
+-        // 27006: no frozen display anchor or readback for continuously metered C auto.
+-        if (mIris26975CZslPreviewSelected && iris27006CAutomatic()) return null;
+         return mIris26975CZslPreviewSelected && iris26975CSelectedForMotion() &&
+                 mIris26988CPreview.wantsSample(owner,timestampNs)?owner:null;
+     }
+@@ -446,7 +419,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     /** NaN means not C OFF auto. The renderer must retain its original A/B owner. */
+     public float iris26988CDisplayGain(long timestampNs) {
+         if(!mIris26975CZslPreviewSelected || !iris26975CSelectedForMotion()) return Float.NaN;
+-        if (iris27006CAutomatic()) return 1f; // neutral; do not restore stale brightness or compensate twice
+         return mIris26988CPreview.gain(mIris26975CProvenRawPreviewRequest,timestampNs);
+     }
+     // All epoch reference operations are serialized by mZslBufferLock.
+@@ -515,8 +487,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 mIris26975CProvenRawPreviewSession = session;
+                 mIris26975CProvenRawPreviewReader = mImageReaderRaw;
+                 mIris26975CProvenRawPreviewRequest = request;
+-                if(iris27006CAutomatic()) mIris26988CPreview.reset();
+-                else if(java.util.Objects.equals(request.get(CaptureRequest.CONTROL_AE_MODE),CaptureRequest.CONTROL_AE_MODE_ON))
++                if(java.util.Objects.equals(request.get(CaptureRequest.CONTROL_AE_MODE),CaptureRequest.CONTROL_AE_MODE_ON))
+                     mIris26988CPreview.beginAuto(request,mIris26988CKeepTapAnchor);
+                 else if(!mIris26988CPreview.owns(request)) mIris26988CPreview.reset();
+             } else mIris26988CPreview.reset();
+@@ -612,83 +583,213 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         return newest;
+     }
+ 
+-    private boolean iris27006CAutomatic() {
+-        return iris26975CSelectedForMotion() && (getParamController()==null ||
+-                (getParamController().getCurrentExposureValue()==0.0 &&
+-                 getParamController().getCurrentISOValue()==0.0));
+-    }
+-
+-    /** Submit outside the RAW ring lock: rebuild acquires builder then ring.
+-     * A queued bias change must never cross a lens, session, request or shutter boundary. */
+-    private void iris27006QueueAeUpdate(CaptureRequest witness) {
+-        final Handler handler=mBackgroundHandler;
+-        final CameraCaptureSession session=mCaptureSession;
+-        final ImageReader reader=mImageReaderRaw;
+-        final String lens=physicalID;
+-        if(handler==null || session==null || reader==null) return;
+-        handler.post(() -> {
+-            synchronized(mZslBufferLock) {
+-                if(handler!=mBackgroundHandler || session!=mCaptureSession || reader!=mImageReaderRaw ||
+-                        witness!=mIris26975CProvenRawPreviewRequest || !java.util.Objects.equals(lens,physicalID) ||
+-                        mIris26976CCaptureAdmission || mIris26972CShutterSession!=null || mIris26979CTouchUpdate ||
+-                        !iris27006CAutomatic()) return;
+-            }
+-            rebuildPreviewBuilder(true);
+-        });
+-    }
+-
+-    /** 27006: the live camera remains in unlocked HAL AE. RAW evidence adjusts
+-     * only bounded AE compensation, never the preview shutter/ISO or AE mode.
+-     * SS/ISO optimization is performed once at the independent still admission.
+-     * No scene-change gate, no brightness-anchor gain, no periodic AE reset. */
++    /** C-owned AE->same-exposure RAW epoch. An adaptive legal pair is frozen;
++     * original template antibanding is retained, no B exposure/flicker state.
++     * Called from the existing preview callback Handler after exact pairing. */
+     private void iris26976CAdvanceEpoch(TotalCaptureResult paired) {
+-        if (paired==null || !iris27006CAutomatic() || mIris26976CCaptureAdmission ||
++        if (paired==null || !iris26975CSelectedForMotion() || (mIris26976CCaptureAdmission && !mIris26980CWaitingForLock) ||
+                 mIris26972CShutterSession!=null || mZslCapturing || mCameraDevice==null ||
+-                mBackgroundHandler==null || mCaptureSession==null || mPreviewRequestBuilder==null) return;
++                mBackgroundHandler==null || mCaptureSession==null || mPreviewRequestBuilder==null)
++            return;
++        if (getParamController()!=null && (getParamController().getCurrentExposureValue()!=0.0 ||
++                getParamController().getCurrentISOValue()!=0.0)) return;
+         synchronized (mZslBufferLock) {
+-            if(mIris26976CCaptureAdmission || mIris26972CShutterSession!=null || mIris26979CTouchUpdate ||
++            if((mIris26976CCaptureAdmission && !mIris26980CWaitingForLock) || mIris26972CShutterSession!=null || mIris26979CTouchUpdate ||
+                     paired.getRequest()!=mIris26975CProvenRawPreviewRequest ||
+-                    mIris26975CProvenRawPreviewSession!=mCaptureSession ||
+-                    !iris27006CAutomatic()) return;
++                    mIris26975CProvenRawPreviewSession!=mCaptureSession) return;
+             final CaptureResult physical=iris26976CPhysicalPreview(paired);
+             if(physical==null) return;
+             final Long ts=physical.get(CaptureResult.SENSOR_TIMESTAMP);
+             final Long ss=physical.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+             final Integer iso=physical.get(CaptureResult.SENSOR_SENSITIVITY);
+-            if(ts==null || ss==null || iso==null || ss<=0 || iso<=0) return;
++            if(ts==null || ss==null || iso==null) return;
+             try {
++                final CameraCharacteristics chars=mCameraManager.getCameraCharacteristics(physicalID);
++                final CaptureRequest.Builder builder=mPreviewRequestBuilder;
++                final CameraCaptureSession session=mCaptureSession;
+                 mIris26979CTracking.selectLens(physicalID);
+-                if(!java.util.Objects.equals(paired.getRequest().get(CaptureRequest.CONTROL_AE_MODE),CaptureRequest.CONTROL_AE_MODE_ON)) return;
++                final boolean locked=paired.getRequest()==mIris26976CLockedPreviewRequest;
+                 final android.util.Range<Integer> compRange=mCameraCharacteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+                 final android.util.Rational compStep=mCameraCharacteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+-                if(compRange==null || compStep==null || compStep.floatValue()<=0f) return;
+                 final int userComp=getParamController()==null?0:getParamController().EV;
+-                final int baseComp=Math.max(compRange.getLower(),Math.min(compRange.getUpper(),userComp));
+-                final float step=compStep.floatValue();
+-                mIris26979CTracking.selectUserComp(baseComp);
+                 final Integer requestedComp=paired.getRequest().get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
+                 final Integer observedComp=paired.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION);
+-                if(requestedComp==null || (observedComp!=null && !requestedComp.equals(observedComp))) return;
+-                final int target=mIris26979CTracking.compensation(userComp,compRange.getLower(),compRange.getUpper(),step);
+-                if(requestedComp!=target) { iris27006QueueAeUpdate(paired.getRequest()); return; }
+-                if(mIris26980CTouchRegion!=null && !java.util.Arrays.equals(paired.getRequest().get(CaptureRequest.CONTROL_AE_REGIONS),mIris26980CTouchRegion)) return;
+-                if(!mIris26979CTracking.shouldSampleLive27006(ts)) return;
+-                final CameraCharacteristics chars=mCameraManager.getCameraCharacteristics(physicalID);
++                final float step=compStep==null?0f:compStep.floatValue();
++                final int baseComp=compRange==null?userComp:Math.max(compRange.getLower(),Math.min(compRange.getUpper(),userComp));
++                mIris26979CTracking.selectUserComp(baseComp);
++                final float appliedEv=requestedComp==null?0f:Math.max(0f,(baseComp-requestedComp)*step);
++                if(compRange!=null && requestedComp!=null && requestedComp!=mIris26979CTracking.compensation(userComp,compRange.getLower(),compRange.getUpper(),step)) {
++                    // A previous submission may have failed or the user EV changed. Retry the pending target,
++                    // never accumulate additional protection against an exposure that has not applied it.
++                    rebuildPreviewBuilder(true);
++                    return;
++                }
++                if(locked) {
++                    if(!mIris26979CTracking.shouldProbe(ts)) return;
++                } else {
++                    if(!java.util.Objects.equals(paired.getRequest().get(CaptureRequest.CONTROL_AE_MODE),CaptureRequest.CONTROL_AE_MODE_ON)) return;
++                    if(requestedComp!=null && observedComp!=null && !requestedComp.equals(observedComp)) return;
++                    final boolean touch=mIris26980CTouchRegion!=null;
++                    if(touch && !java.util.Arrays.equals(paired.getRequest().get(CaptureRequest.CONTROL_AE_REGIONS),mIris26980CTouchRegion)) return;
++                    final Integer logicalAe=paired.get(CaptureResult.CONTROL_AE_STATE);
++                    final Integer physicalAe=physical.get(CaptureResult.CONTROL_AE_STATE);
++                    final Integer aeState=physicalAe!=null && (physicalAe==1||physicalAe==5) ? physicalAe : (logicalAe!=null?logicalAe:physicalAe);
++                    if(!mIris26979CTracking.observeAuto(ts,ss,iso,aeState,touch)) return;
++                }
++                final IrisZoomController.ZoomSnapshot cZoom27004=IrisZoomController.snapshot();
++                final float cLocalZoom27004=Math.max(cZoom27004.globalZoom,cZoom27004.outputLocalZoom);
++                mIris26988CPreview.setZoom27004(cLocalZoom27004);
+                 final com.particlesdevs.photoncamera.processing.experimentc.Iris26975CRawHighlightMeter.Measurement meter=
+                         iris26975CMeterOwnRawAtShutter(chars,physical,ss,iso);
+-                if(meter==null) return; // missing data never resets or freezes HAL AE
+-                final Integer ae=physical.get(CaptureResult.CONTROL_AE_STATE);
+-                final Integer logicalAe=paired.get(CaptureResult.CONTROL_AE_STATE);
+-                final boolean searching=(ae!=null && (ae==1||ae==5)) || (logicalAe!=null && (logicalAe==1||logicalAe==5));
+-                if(mIris26979CTracking.observeLive27006(ts,meter.protectionEv,meter.highlightSignal,meter.clippedFraction,
+-                        requestedComp,step,baseComp,compRange.getLower(),compRange.getUpper(),searching)) {
+-                    Log.i(TAG,"IRIS_27006_C_LIVE_AE comp="+requestedComp+" next="+
+-                            mIris26979CTracking.compensation(userComp,compRange.getLower(),compRange.getUpper(),step)+
+-                            " high="+meter.highlightSignal+" clipped="+meter.clippedFraction+" searching="+searching);
+-                    iris27006QueueAeUpdate(paired.getRequest());
++                // Require proved RAW evidence before locking or adjusting. A missing sample is not a scene change.
++                if(meter==null) {
++                    if(locked) {
++                        mIris26979CTracking.observeLocked27004(ts,Float.NaN,Float.NaN,Float.NaN,cLocalZoom27004);
++                        if(compRange!=null) mIris26979CTracking.observeLockedProtection(ts,Float.NaN,Float.NaN,
++                                appliedEv,step,baseComp,compRange.getLower(),compRange.getUpper());
++                    }
++                    return;
++                }
++                final boolean persistentClip27004=locked && compRange!=null &&
++                        mIris26979CTracking.observeLockedProtection(ts,meter.protectionEv,meter.clippedFraction,
++                                appliedEv,step,baseComp,compRange.getLower(),compRange.getUpper());
++                final boolean clipping27004=meter.protectionEv>=.08f && meter.clippedFraction>=.002f;
++                final boolean sceneChanged=locked && mIris26979CTracking.observeLocked27004(ts,meter.mean,
++                        meter.clippedFraction,meter.highlightSignal,cLocalZoom27004) && !clipping27004 && !persistentClip27004;
++                // Only a meaningful change opens a new unprotected HAL metering epoch.
++                // Only proved persistent clipping may revise the bounded absolute protection target.
++                if(sceneChanged) {
++                    mIris26979CTracking.clearProtection();
++                    iris26980CClearReferenceLocked();
++                }
++                final boolean touch=mIris26980CTouchRegion!=null;
++                if(!locked && !mIris26988CPreview.owns(paired.getRequest()))
++                    mIris26988CPreview.beginAuto(paired.getRequest(),false); // proved settled request, never stale touch
++                final boolean displayReady=!locked && mIris26988CPreview.observe(paired.getRequest(),ts,ss,iso,meter.mean);
++                // A new tap must acquire its own body-brightness anchor, not the old global AE.
++                // Bounded wait: unsupported preview sampling must not stall the RAW ring.
++                if(!locked && touch && !displayReady) return;
++                final boolean biasChanged=persistentClip27004 || (!locked && compRange!=null && mIris26979CTracking.observeProtection(
++                        meter.protectionEv,meter.highlightSignal,meter.clippedFraction,appliedEv,step,baseComp,compRange.getLower(),compRange.getUpper()));
++                if(sceneChanged||biasChanged) {
++                    // Apply one absolute compensation target; a new scene must first establish its own base.
++                    // HAL retains its antibanding authority and the existing touch region.
++                    final int nextComp=compRange==null?baseComp:mIris26979CTracking.compensation(userComp,compRange.getLower(),compRange.getUpper(),step);
++                    Log.i(TAG,"IRIS_26981_C_ABSOLUTE_TARGET scene="+sceneChanged+" touch="+(mIris26980CTouchRegion!=null)+" baseComp="+baseComp+" protection="+mIris26979CTracking.protectionEv()+" comp="+nextComp);
++                    mIris26988CKeepTapAnchor=biasChanged && !sceneChanged && (touch || persistentClip27004) && mIris26988CPreview.anchorReady();
++                    if(persistentClip27004) Log.i(TAG,"IRIS_27004_C_PERSISTENT_CLIP_REPROTECT demand="+meter.protectionEv+" clipped="+meter.clippedFraction+" target="+nextComp);
++                    if(sceneChanged) mIris26988CPreview.reset();
++                    try { rebuildPreviewBuilder(true); }
++                    finally { mIris26988CKeepTapAnchor=false; }
++                    return;
++                }
++                if(locked) {
++                    mIris26988CPreview.observe(paired.getRequest(),ts,ss,iso,meter.mean);
++                    if(mIris26980CReferenceRequest==paired.getRequest()) {
++                        double ratio=(meter.mean+.002)/(mIris26980CReferenceMean+.002);
++                        if(ratio<.85 || ratio>1.18 || appliedEv>.03f || meter.clippedFraction>.0005f)
++                            iris26980CClearReferenceLocked();
++                        else mIris26980CReferenceLastProof=android.os.SystemClock.elapsedRealtime();
++                    }
++                    return;
++                }
++                // The unprotected low-light preview is the brightness reference, not a
++                // later HAL-to-manual display shift. Never use a stale reference in a
++                // protected bright scene (preserves the observed 090157 behavior).
++                if(!displayReady) return;
++                final boolean darkReference=appliedEv<=.03f && meter.protectionEv<=.03f &&
++                        meter.mean<=.08f && meter.highlightSignal<=.65f && meter.clippedFraction<=.0005f;
++                final boolean safeReserveReference=appliedEv<=.03f && meter.protectionEv<=.03f &&
++                        meter.mean<=.08f && meter.peakSignal<=.70f && meter.clippedFraction==0f &&
++                        mIris26988CPreview.anchorReady();
++                // The original HDRNet thumbnail continues to set intended rendering brightness.
++                // Only a proven, unclipped low-gain reserve can use it to collect extra photons.
++                if((darkReference||safeReserveReference) && mTextureView!=null) {
++                    if(mIris26980CReferenceRequest!=paired.getRequest()) {
++                        iris26980CClearReferenceLocked();
++                        try {
++                            mIris26980CReference=mTextureView.requestCPreview();
++                            mIris26980CReferenceRequest=paired.getRequest();
++                            mIris26980CReferenceTs=ts;
++                            mIris26980CReferenceMean=meter.mean;
++                            return; // keep the same AE request active until PixelCopy has run
++                        } catch(RuntimeException previewFailure) {
++                            Log.w(TAG,"IRIS_26980_C_UNPROTECTED_REFERENCE_UNAVAILABLE",previewFailure);
++                        }
++                    } else {
++                        double ratio=(meter.mean+.002)/(mIris26980CReferenceMean+.002);
++                        if(ratio<.85 || ratio>1.18 || ts-mIris26980CReferenceTs>400_000_000L)
++                            iris26980CClearReferenceLocked();
++                        else if(mIris26980CReference!=null && !mIris26980CReference.isReady() &&
++                                ts-mIris26980CReferenceTs<160_000_000L) return;
++                    }
++                } else iris26980CClearReferenceLocked();
++                // Select a legal manual pair from the proved protected HAL exposure.
++                final android.util.Range<Long> range=chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
++                final android.util.Range<Integer> gain=chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
++                final Long frameLimit=chars.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION);
++                if(range==null || gain==null) return;
++                final int gyro=PhotonCamera.getGyro()==null?-1:PhotonCamera.getGyro().getFilteredShakiness();
++                final Float focal=physical.get(CaptureResult.LENS_FOCAL_LENGTH);
++                final android.util.SizeF sensorSize=chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
++                final android.graphics.Rect active=chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
++                final android.graphics.Rect physicalCrop=physical.get(CaptureResult.SCALER_CROP_REGION);
++                float equivalentMm=focal!=null && sensorSize!=null && sensorSize.getWidth()>0f
++                        ? 36f*focal/sensorSize.getWidth():Float.NaN;
++                if(active!=null && physicalCrop!=null && physicalCrop.width()>0 && active.contains(physicalCrop))
++                    equivalentMm*=Math.max(1f,(float)active.width()/physicalCrop.width());
++                final boolean appearanceReady=mIris26988CPreview.anchorReady() &&
++                        mIris26980CReferenceRequest==paired.getRequest() && mIris26980CReference!=null &&
++                        mIris26980CReference.isReady();
++                final com.particlesdevs.photoncamera.processing.experimentc.Iris26988CExposurePlan.Pair chosen=
++                        com.particlesdevs.photoncamera.processing.experimentc.Iris26988CExposurePlan.plan(
++                            ss,iso,range.getLower(),range.getUpper(),gain.getLower(),gain.getUpper(),
++                            frameLimit==null?0L:frameLimit,gyro,equivalentMm,
++                            physical.get(CaptureResult.STATISTICS_SCENE_FLICKER),meter.mean,meter.highlightSignal,
++                            meter.peakSignal,meter.clippedFraction,appliedEv,meter.protectionEv,appearanceReady);
++                Log.i(TAG,"IRIS_26988_C_EXPOSURE touch="+touch+" anchor="+mIris26988CPreview.anchorReady()+
++                        " appearanceReady="+appearanceReady+" peak="+meter.peakSignal+
++                        " clipped="+meter.clippedFraction+" residualDemand="+meter.protectionEv+
++                        " rawExposureRatio="+chosen.exposureRatio+" protection="+appliedEv);
++                Log.i(TAG,"IRIS_26981_C_ADAPTIVE_PAIR base="+ss+"/"+iso+" chosen="+chosen.shutterNs+"/"+chosen.iso+" gyro="+gyro+" equivalentMm="+equivalentMm+" protection="+appliedEv);
++                builder.set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_OFF);
++                builder.set(CaptureRequest.CONTROL_AE_LOCK,false);
++                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME,chosen.shutterNs);
++                builder.set(CaptureRequest.SENSOR_SENSITIVITY,chosen.iso);
++                builder.set(CaptureRequest.SENSOR_FRAME_DURATION,null);
++                builder.set(CaptureRequest.FLASH_MODE,CaptureRequest.FLASH_MODE_OFF);
++                final CaptureRequest next=builder.build();
++                try {
++                    // Camera callbacks share this Handler. Successful submission first,
++                    // then atomically publish the immutable request before callbacks run.
++                    session.setRepeatingRequest(next,mCaptureCallback,mBackgroundHandler);
++                } catch (CameraAccessException | RuntimeException rejected) {
++                    builder.set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_ON);
++                    builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME,null);
++                    builder.set(CaptureRequest.SENSOR_SENSITIVITY,null);
++                    Log.w(TAG,"IRIS_26976_C_PREVIEW_FREEZE_REJECTED; retain HAL AE",rejected);
++                    return;
+                 }
++                // Transfer the proved pre-lock reference across exactly this request transition.
++                final com.particlesdevs.photoncamera.processing.experimentc.Iris26977CPreviewTicket ref=
++                        mIris26980CReference!=null && mIris26980CReference.isReady()?mIris26980CReference:null;
++                if(ref!=null) mIris26980CReference=null;
++                final float refMean=mIris26980CReferenceMean;
++                mIris26988CPreview.beginManual(paired.getRequest(),next,ts);
++                mPreviewInputRequest=next;
++                iris26975CRecordPreviewRequest(session,builder,next);
++                mIris26976CLockedPreviewRequest=next;
++                if(ref!=null) {
++                    mIris26980CReference=ref;
++                    mIris26980CReferenceRequest=next;
++                    mIris26980CReferenceMean=(float)(refMean*((double)chosen.shutterNs*chosen.iso/((double)ss*iso)));
++                    mIris26980CReferenceLastProof=android.os.SystemClock.elapsedRealtime();
++                }
++                Log.i(TAG,"IRIS_26976_C_ZSL_EPOCH_LOCK base="+ss+"/"+iso+
++                        " requested="+chosen.shutterNs+"/"+chosen.iso+
++                        " highlightEv="+appliedEv+" donorTemplateAntibanding=true");
+             } catch (CameraAccessException | RuntimeException failure) {
+-                Log.w(TAG,"IRIS_27006_C_LIVE_METER_UNAVAILABLE; retain continuous HAL AE",failure);
++                Log.w(TAG,"IRIS_26976_C_EPOCH_NOT_READY; retain existing preview",failure);
+             }
+         }
+     }
+@@ -13380,37 +13481,8 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                     cPhysicalPreview.get(CaptureResult.STATISTICS_SCENE_FLICKER));
+             if (meter != null && meter.protectionEv > .03f && !cHighlightCompatible)
+                 Log.i(TAG,"IRIS_26975_C_HIGHLIGHT_DEFERRED preserveDonorMeteredFlickerExposure=true");
+-            long selectedSs=donorExposure.shutterNs;
+-            int selectedIso=donorExposure.iso;
+-            if(!night && !cUserManualExposure && requestReady && cCurrentRaw) {
+-                final com.particlesdevs.photoncamera.processing.experimentc.Iris26975CRawHighlightMeter.Measurement liveMeter=
+-                        iris26975CMeterOwnRawAtShutter(cPhysicalCharacteristics,cPhysicalPreview,selectedSs,selectedIso);
+-                if(liveMeter!=null && ss!=null && gain!=null) {
+-                    final int gyro=PhotonCamera.getGyro()==null?-1:PhotonCamera.getGyro().getFilteredShakiness();
+-                    final Float focal=cPhysicalPreview.get(CaptureResult.LENS_FOCAL_LENGTH);
+-                    final android.util.SizeF sensor=cPhysicalCharacteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+-                    final android.graphics.Rect active=cPhysicalCharacteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+-                    final android.graphics.Rect crop=cPhysicalPreview.get(CaptureResult.SCALER_CROP_REGION);
+-                    float mm=focal!=null && sensor!=null && sensor.getWidth()>0f?36f*focal/sensor.getWidth():Float.NaN;
+-                    if(active!=null && crop!=null && crop.width()>0 && active.contains(crop))
+-                        mm*=Math.max(1f,(float)active.width()/crop.width());
+-                    final IrisZoomController.ZoomSnapshot zoom=IrisZoomController.snapshot();
+-                    if(Float.isFinite(zoom.residualSoftwareZoom)) mm*=Math.max(1f,zoom.residualSoftwareZoom);
+-                    final float protection;
+-                    synchronized(mZslBufferLock) { protection=mIris26979CTracking.protectionEv(); }
+-                    final com.particlesdevs.photoncamera.processing.experimentc.Iris26988CExposurePlan.Pair chosen=
+-                            com.particlesdevs.photoncamera.processing.experimentc.Iris26988CExposurePlan.plan(
+-                                    selectedSs,selectedIso,minSs,maxSs,minIso,maxIso,maxFrame==null?0L:maxFrame,
+-                                    gyro,mm,cPhysicalPreview.get(CaptureResult.STATISTICS_SCENE_FLICKER),
+-                                    liveMeter.mean,liveMeter.highlightSignal,liveMeter.peakSignal,liveMeter.clippedFraction,
+-                                    protection,liveMeter.protectionEv,previewTicket.isReady());
+-                    selectedSs=chosen.shutterNs;selectedIso=chosen.iso;
+-                    Log.i(TAG,"IRIS_27006_C_STILL_PRIORITY base="+donorExposure.shutterNs+"/"+donorExposure.iso+
+-                            " selected="+selectedSs+"/"+selectedIso+" ratio="+chosen.exposureRatio);
+-                }
+-            }
+             cHighlightDecision = com.particlesdevs.photoncamera.processing.experimentc.Iris26975CHighlightFreeze.freezeOwnMeter(
+-                    cUserManualExposure, selectedSs, selectedIso,
++                    cUserManualExposure, donorExposure.shutterNs, donorExposure.iso,
+                     meter == null || !cHighlightCompatible ? Float.NaN : meter.protectionEv,
+                     minSs,maxSs,minIso,maxIso);
+         } catch (RuntimeException invalid) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris26981CExposureTracking.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris26981CExposureTracking.java
+index 1619be92646576e665ae0d8803cab474e71a0387..d203607ac3d52dab6805c008b7524aff4d08ad02 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris26981CExposureTracking.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris26981CExposureTracking.java
+@@ -15,10 +15,6 @@ public final class Iris26981CExposureTracking {
+     private int lastIso, stableVotes, sceneVotes;
+     private int clipVotes, sceneDirection;
+     private long clipTs, sceneSince;
+-    // C auto 27006: per-request settle, independent clip/release evidence.
+-    // The applied compensation remains across request changes, only evidence resets.
+-    private long liveSampleTs, liveBrightSince, liveReleaseSince, liveVoteTs;
+-    private int liveBrightVotes,liveReleaseVotes;
+     private float baselineMean = Float.NaN, baselineClipped = Float.NaN, baselineHigh = Float.NaN;
+     public void reset() { lens=null; userBaseComp=null; clearProtection(); }
+     public void selectLens(String id) {
+@@ -28,7 +24,6 @@ public final class Iris26981CExposureTracking {
+         autoTs=firstAutoTs=probeTs=lastShutter=0L;
+         lastIso=stableVotes=sceneVotes=clipVotes=sceneDirection=0;
+         clipTs=sceneSince=0L;
+-        liveSampleTs=liveBrightSince=liveReleaseSince=liveVoteTs=0L;liveBrightVotes=liveReleaseVotes=0;
+         baselineMean=baselineClipped=baselineHigh=Float.NaN;
+     }
+     public void clearProtection() { protectionEv=0f; decided=false; resetRequest(); }
+@@ -42,61 +37,6 @@ public final class Iris26981CExposureTracking {
+         int offset=Math.min((int)Math.floor(1.50f/step+0.0001f),Math.max(0,Math.round(protectionEv/step)));
+         return (int)Math.max(lo,(long)base-offset);
+     }
+-    /** Limit use of the existing exact RAW sampler. Missing samples never halt HAL AE. */
+-    public boolean shouldSampleLive27006(long ts) {
+-        if(ts<=0L || ts<=liveSampleTs || (liveSampleTs!=0L && ts-liveSampleTs<120_000_000L)) return false;
+-        liveSampleTs=ts;return true;
+-    }
+-    /** Continuous negative-only AE bias. Attack on measured clipping, release when
+-     * measured highlight headroom is sufficient to add a quantized step. No scene
+-     * detector or requirement that a telephoto scene remain still for 480 ms.
+-     * Do not sum repeated votes before the new request has actually taken effect.
+-     * Searching AE needs additional release evidence except for proved large highlight headroom. */
+-    public boolean observeLive27006(long ts,float demand,float high,float clipped,int appliedComp,
+-            float step,int user,int lo,int hi,boolean searching) {
+-        if(ts<=liveVoteTs || ts<=0L || !Float.isFinite(demand)||!Float.isFinite(high)||
+-                !Float.isFinite(clipped)||demand<0f||high<0f||high>1f||clipped<0f||clipped>1f||
+-                !Float.isFinite(step)||step<=0f||step>1.50f||lo>hi) return false;
+-        selectUserComp(user);
+-        int before=compensation(user,lo,hi,step);
+-        if(before!=appliedComp) return false;
+-        if(liveVoteTs>0L && ts-liveVoteTs>1_500_000_000L) {
+-            liveBrightVotes=liveReleaseVotes=0;liveBrightSince=liveReleaseSince=0L;
+-        }
+-        liveVoteTs=ts;
+-        final boolean bright=demand>=.08f && (clipped>=.002f || high>=.94f);
+-        final boolean release=demand<=.03f && clipped<.0005f && high*Math.pow(2.0,step)<=.88;
+-        final boolean strongRelease=release && high<=.35f;
+-        if(bright) {
+-            if(liveBrightVotes==0) liveBrightSince=ts;
+-            liveBrightVotes=Math.min(2,liveBrightVotes+1);
+-        } else { liveBrightVotes=0;liveBrightSince=0L; }
+-        if(release) {
+-            if(liveReleaseVotes==0) liveReleaseSince=ts;
+-            liveReleaseVotes=Math.min(4,liveReleaseVotes+1);
+-        } else { liveReleaseVotes=0;liveReleaseSince=0L; }
+-        // Up to half an EV per confirmed retarget (or the smallest available
+-        // hardware step). Release requires projected headroom, not a scene gate.
+-        // Very dark evidence can release during SEARCHING, preventing permanent
+-        // underexposure on vendors that rarely report CONVERGED.
+-        int offset=Math.max(0,user-before);
+-        int maxOffset=Math.min(Math.max(0,user-lo),(int)Math.floor(1.50f/step+1e-4f));
+-        int batch=Math.max(1,(int)Math.floor(.50f/step+1e-4f));
+-        int next=offset;
+-        if(liveBrightVotes>=2 && ts-liveBrightSince>=120_000_000L) {
+-            int attack=Math.max(1,Math.min(batch,(int)Math.ceil(demand/step)));
+-            next=Math.min(maxOffset,offset+attack);
+-        } else if((strongRelease && liveReleaseVotes>=2 && ts-liveReleaseSince>=120_000_000L) ||
+-                (liveReleaseVotes>=(searching?4:3) && ts-liveReleaseSince>=(searching?360_000_000L:240_000_000L))) {
+-            int allowed=Math.min(batch,offset);
+-            while(allowed>0 && high*Math.pow(2.0,allowed*step)>.88) allowed--;
+-            next=offset-allowed;
+-        }
+-        if(next==offset) return false;
+-        protectionEv=next*step;decided=true;
+-        liveBrightVotes=liveReleaseVotes=0;liveBrightSince=liveReleaseSince=0L;
+-        return compensation(user,lo,hi,step)!=before;
+-    }
+     /** Wait for a new request's actual metering to settle, especially after touch AE.
+      * Searching/precapture never qualifies. The fallback is only for absent/vendor AE states. */
+     public boolean observeAuto(long ts,long ss,int iso,Integer ae,boolean touch) {
+diff --git a/app/version.properties b/app/version.properties
+index ab9b74509349a6daf30ecdbb6cf660ed47289294..9edb3f5c2426af7456db795de31ec6d641f18cf9 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727006
+-VERSION_BUILD=27006
++VERSION_NAME=0.9727005
++VERSION_BUILD=27005
