@@ -23,9 +23,27 @@ def smoke(g,env):
  print('PASS unavailable EGL vendor fails closed with diagnostic',flush=True)
  run(*cmd,env=env)
 
+# Kotlin 2.4.21 (the actual Ubuntu 24.04 Actions image) marks the parser
+# environment and configuration constructor as opt-in APIs. Keep the real PSI
+# parser, explicitly opt into these two APIs only, and reject malformed Kotlin.
+def kotlin_parser(t,paths):
+ compiler=khome/'lib/kotlin-compiler.jar'
+ assert compiler.is_file(),compiler
+ jar=t/'parse.jar'
+ run('kotlinc','-version')
+ run('kotlinc','-Xjdk-release=17','-opt-in=org.jetbrains.kotlin.CoreEnvironmentDeprecation','-opt-in=org.jetbrains.kotlin.config.CompilerConfiguration.Internals','-classpath',compiler,R/'Parse27008Kotlin.kt','-d',jar)
+ cmd=['java','-cp',str(jar)+':'+str(khome/'lib/*'),'Parse27008KotlinKt']
+ good=t/'ValidKotlin27008.kt';good.write_text('fun valid27008() = 27008\n')
+ bad=t/'InvalidKotlin27008.kt';bad.write_text('fun invalid27008( {\n')
+ run(*cmd,good)
+ rejected=subprocess.run([*cmd,str(bad)],cwd=R,capture_output=True,text=True)
+ assert rejected.returncode!=0 and str(bad) in rejected.stderr and 'IllegalStateException' in rejected.stderr,(rejected.returncode,rejected.stdout,rejected.stderr)
+ print('PASS actual Kotlin PSI parser accepts valid and rejects invalid syntax',flush=True)
+ if paths:run(*cmd,*paths)
+
 if sys.argv[1:]==['--egl-preflight']:
  with tempfile.TemporaryDirectory(prefix='27008-egl-') as td:
-  g=Path(td)/'gles';shutil.copytree(F/'gles',g);compile_bridge(g);smoke(g,software_env())
+  g=Path(td)/'gles';shutil.copytree(F/'gles',g);compile_bridge(g);smoke(g,software_env());kotlin_parser(Path(td),[])
  sys.exit(0)
 assert not sys.argv[1:],sys.argv[1:]
 with tempfile.TemporaryDirectory(prefix='27008-physical-') as td:
@@ -57,7 +75,7 @@ with tempfile.TemporaryDirectory(prefix='27008-physical-') as td:
 
  o=t/'orientation';shutil.copytree(F/'orientation',o)
  run('javac','--release','17','-d',o,*o.rglob('*.java'),src/'java/com/particlesdevs/photoncamera/settings/Iris27008ExternalLensSettings.java');run('java','-ea','-cp',o,'TestOrientation')
- changed=(R/'27008_CHANGED_RUNTIME_ALLOWLIST.txt').read_text().splitlines();run('java',F/'ParseJava27008.java',*[R/x for x in changed if x.endswith('.java')]);run('kotlinc','-classpath',khome/'lib/kotlin-compiler.jar',R/'Parse27008Kotlin.kt','-d',t/'parse.jar');run('java','-cp',str(t/'parse.jar')+':'+str(khome/'lib/*'),'Parse27008KotlinKt',*[R/x for x in changed if x.endswith('.kt')])
+ changed=(R/'27008_CHANGED_RUNTIME_ALLOWLIST.txt').read_text().splitlines();run('java',F/'ParseJava27008.java',*[R/x for x in changed if x.endswith('.java')]);kotlin_parser(t,[R/x for x in changed if x.endswith('.kt')])
  e=t/'export';shutil.copytree(F/'export',e);build=e/'build';run('cmake','-S',e,'-B',build,'-G','Ninja','-DPHOTON_ROOT='+str(R),'-DCMAKE_BUILD_TYPE=Release');run('cmake','--build',build,'--parallel','4')
  inc=[e,jhome/'include',jhome/'include/linux',cpp/'third_party_26507/libjpeg-turbo/src',build/'jpeg',cpp/'third_party_26507/libultrahdr']
  native=cpp/'iris27008c_export'
