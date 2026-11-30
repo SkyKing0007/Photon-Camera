@@ -1,0 +1,1968 @@
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+index 6f371227816e0684e93ac6c73f6c84955619246b..b580e6d799506a7ff33a493fc141ffbd21d5d9f9 100644
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -316,17 +316,6 @@ target_include_directories(motionv2jpeg PRIVATE
+     ${CMAKE_CURRENT_SOURCE_DIR})
+ target_link_libraries(motionv2jpeg PRIVATE turbojpeg-static jpeg-static iris26507-ultrahdr log jnigraphics android z EGL GLESv3)
+ 
+-# IRIS_27008_C_OFF_DIRECT_FD: donor ab5238bc encoder, independent JNI ABI.
+-# Existing pinned 1.29 native shim, A/B and C ON targets are unchanged.
+-add_library(iris27008cjpeg SHARED iris27008c_export/jpeg_export_jni.cpp iris27008c_export/jpeg_r_encoder.cpp)
+-set_target_properties(iris27008cjpeg PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+-target_compile_options(iris27008cjpeg PRIVATE -O3 -fvisibility=hidden)
+-target_link_options(iris27008cjpeg PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,-Bsymbolic")
+-target_include_directories(iris27008cjpeg PRIVATE
+-    ${IRIS26507_JPEG}/src ${CMAKE_CURRENT_BINARY_DIR}/iris26507-libjpeg-turbo
+-    ${IRIS26507_UHDR} ${IRIS26507_UHDR}/lib/include)
+-target_link_libraries(iris27008cjpeg PRIVATE turbojpeg-static jpeg-static iris26507-ultrahdr log jnigraphics android z)
+-
+ # IRIS_26874_B_PRIVATE_OPTIMIZED_JPEG_LIBRARY
+ # RAWR-style independent optimized codec in Debug. A's original turbojpeg-static,
+ # jpeg-static and motionv2jpeg compile options/links are deliberately unchanged.
+diff --git a/app/src/main/cpp/iris27008c_export/jpeg_export_jni.cpp b/app/src/main/cpp/iris27008c_export/jpeg_export_jni.cpp
+deleted file mode 100644
+index 0a4e408905149a31ddeb155365734750d00de6bd..0000000000000000000000000000000000000000
+--- a/app/src/main/cpp/iris27008c_export/jpeg_export_jni.cpp
++++ /dev/null
+@@ -1,293 +0,0 @@
+-#include <algorithm>
+-#include <android/bitmap.h>
+-#include <android/log.h>
+-#include <array>
+-#include <chrono>
+-#include <cstring>
+-#include <exception>
+-#include <jni.h>
+-#include <memory>
+-#include <string>
+-#include <turbojpeg.h>
+-#include <vector>
+-
+-#include "jpeg_r_encoder.h"
+-
+-#define LOG_TAG "JpegExportNative"
+-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+-#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
+-
+-namespace {
+-
+-using Clock = std::chrono::steady_clock;
+-
+-long long elapsedMs(Clock::time_point start) {
+-  return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+-}
+-
+-class ScopedBitmapPixels {
+-public:
+-  ScopedBitmapPixels(JNIEnv *env, jobject bitmap) : env_(env), bitmap_(bitmap) {
+-    locked_ = AndroidBitmap_lockPixels(env_, bitmap_, &data_) ==
+-              ANDROID_BITMAP_RESULT_SUCCESS;
+-  }
+-
+-  ~ScopedBitmapPixels() {
+-    if (locked_) {
+-      AndroidBitmap_unlockPixels(env_, bitmap_);
+-    }
+-  }
+-
+-  const unsigned char *get() const {
+-    return locked_ ? static_cast<const unsigned char *>(data_) : nullptr;
+-  }
+-
+-private:
+-  JNIEnv *env_;
+-  jobject bitmap_;
+-  void *data_ = nullptr;
+-  bool locked_ = false;
+-};
+-
+-struct TurboJpegDeleter {
+-  void operator()(unsigned char *data) const { tj3Free(data); }
+-};
+-
+-using TurboJpegBuffer = std::unique_ptr<unsigned char, TurboJpegDeleter>;
+-using TurboJpegEncoder = std::unique_ptr<void, decltype(&tj3Destroy)>;
+-
+-struct EncodedJpeg {
+-  TurboJpegBuffer data;
+-  size_t size = 0;
+-};
+-
+-EncodedJpeg encodeJpeg(JNIEnv *env, jobject bitmap, jint quality,
+-                       jbyteArray icc_profile, bool is_gainmap) {
+-  const char *label = is_gainmap ? "Gain map JPEG" : "JPEG 4:4:4";
+-  AndroidBitmapInfo info{};
+-  if (!bitmap ||
+-      AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+-      info.width == 0 || info.height == 0 ||
+-      (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 &&
+-       (!is_gainmap || info.format != ANDROID_BITMAP_FORMAT_A_8))) {
+-    LOGE("%s encode received an unsupported bitmap", label);
+-    return {};
+-  }
+-
+-  const ScopedBitmapPixels pixels(env, bitmap);
+-  if (!pixels.get()) {
+-    LOGE("%s encode failed to lock bitmap pixels", label);
+-    return {};
+-  }
+-
+-  TurboJpegEncoder encoder(tj3Init(TJINIT_COMPRESS), tj3Destroy);
+-  if (!encoder) {
+-    LOGE("%s encode failed to initialize libjpeg-turbo: %s", label,
+-         tj3GetErrorStr(nullptr));
+-    return {};
+-  }
+-
+-  const bool grayscale = info.format == ANDROID_BITMAP_FORMAT_A_8;
+-  if (tj3Set(encoder.get(), TJPARAM_QUALITY,
+-             std::clamp(static_cast<int>(quality), 1, 100)) < 0 ||
+-      tj3Set(encoder.get(), TJPARAM_SUBSAMP, grayscale ? TJSAMP_GRAY : TJSAMP_444) < 0 ||
+-      tj3Set(encoder.get(), TJPARAM_OPTIMIZE, 1) < 0) {
+-    LOGE("%s encode failed to configure libjpeg-turbo: %s", label,
+-         tj3GetErrorStr(encoder.get()));
+-    return {};
+-  }
+-
+-  if (icc_profile) {
+-    const jsize icc_size = env->GetArrayLength(icc_profile);
+-    if (icc_size <= 0) {
+-      LOGE("%s encode received an empty ICC profile", label);
+-      return {};
+-    }
+-    std::vector<unsigned char> icc_bytes(static_cast<size_t>(icc_size));
+-    env->GetByteArrayRegion(icc_profile, 0, icc_size,
+-                            reinterpret_cast<jbyte *>(icc_bytes.data()));
+-    if (env->ExceptionCheck() ||
+-        tj3SetICCProfile(encoder.get(), icc_bytes.data(), icc_bytes.size()) < 0) {
+-      LOGE("%s encode failed to attach ICC profile: %s", label,
+-           tj3GetErrorStr(encoder.get()));
+-      return {};
+-    }
+-  }
+-
+-  unsigned char *jpeg_buffer = nullptr;
+-  size_t jpeg_size = 0;
+-  const int result = tj3Compress8(
+-      encoder.get(), pixels.get(), static_cast<int>(info.width),
+-      static_cast<int>(info.stride), static_cast<int>(info.height),
+-      grayscale ? TJPF_GRAY : TJPF_RGBA, &jpeg_buffer, &jpeg_size);
+-  EncodedJpeg encoded{TurboJpegBuffer(jpeg_buffer), jpeg_size};
+-  if (result < 0 || !encoded.data || encoded.size == 0) {
+-    LOGE("%s encode failed: %s", label, tj3GetErrorStr(encoder.get()));
+-    return {};
+-  }
+-  return encoded;
+-}
+-
+-// ExifWriter supplies the APP1 payload. Keeping the marker before packaging
+-// lets libultrahdr account for it when it writes container offsets.
+-bool buildExifPrefix(JNIEnv *env, jbyteArray exif, const EncodedJpeg &jpeg,
+-                     std::vector<unsigned char> *prefix) {
+-  if (!exif) {
+-    return true;
+-  }
+-
+-  const jsize exif_size = env->GetArrayLength(exif);
+-  if (exif_size <= 0 || exif_size > 65533 || jpeg.size < 2 ||
+-      jpeg.data.get()[0] != 0xff || jpeg.data.get()[1] != 0xd8) {
+-    LOGE("JPEG export received an invalid EXIF payload or JPEG header");
+-    return false;
+-  }
+-
+-  const int marker_length = exif_size + 2;
+-  *prefix = {0xff, 0xd8, 0xff, 0xe1,
+-             static_cast<unsigned char>(marker_length >> 8),
+-             static_cast<unsigned char>(marker_length & 0xff)};
+-  const size_t payload_offset = prefix->size();
+-  prefix->resize(payload_offset + static_cast<size_t>(exif_size));
+-  env->GetByteArrayRegion(exif, 0, exif_size,
+-                          reinterpret_cast<jbyte *>(prefix->data() + payload_offset));
+-  return !env->ExceptionCheck();
+-}
+-
+-bool copyFloat3(JNIEnv *env, jfloatArray source,
+-                std::array<float, 3> *destination) {
+-  if (!source || env->GetArrayLength(source) != 3) {
+-    return false;
+-  }
+-  env->GetFloatArrayRegion(source, 0, 3, destination->data());
+-  return !env->ExceptionCheck();
+-}
+-
+-} // namespace
+-
+-extern "C" JNIEXPORT jlong JNICALL
+-Java_com_hinnka_mycamera_processor_experimentc_original129_gallery_Iris27008JpegFdNative_writeNative(
+-    JNIEnv *env, jobject /* this */, jobject bitmap, jint output_fd,
+-    jint quality, jbyteArray icc_profile, jbyteArray exif) {
+-  try {
+-    if (output_fd < 0) {
+-      return 0;
+-    }
+-    const auto encode_start = Clock::now();
+-    const auto jpeg = encodeJpeg(env, bitmap, quality, icc_profile, false);
+-    if (!jpeg.data) {
+-      return 0;
+-    }
+-    const auto encode_ms = elapsedMs(encode_start);
+-
+-    const auto write_start = Clock::now();
+-    std::vector<unsigned char> prefix;
+-    if (!buildExifPrefix(env, exif, jpeg, &prefix)) {
+-      return 0;
+-    }
+-    const size_t jpeg_offset = prefix.empty() ? 0 : 2;
+-    if ((!prefix.empty() && !photon::writeJpegToFd(output_fd, prefix.data(), prefix.size())) ||
+-        !photon::writeJpegToFd(output_fd, jpeg.data.get() + jpeg_offset,
+-                                jpeg.size - jpeg_offset)) {
+-      LOGE("JPEG 4:4:4 failed to write to output");
+-      return 0;
+-    }
+-    LOGD("JPEG 4:4:4 timing baseEncodeMs=%lld writeMs=%lld", encode_ms,
+-         elapsedMs(write_start));
+-    return static_cast<jlong>(prefix.size() + jpeg.size - jpeg_offset);
+-  } catch (const std::exception &error) {
+-    LOGE("JPEG 4:4:4 export failed: %s", error.what());
+-    return 0;
+-  }
+-}
+-
+-extern "C" JNIEXPORT jlong JNICALL
+-Java_com_hinnka_mycamera_processor_experimentc_original129_gallery_Iris27008JpegFdNative_writeJpegRNative(
+-    JNIEnv *env, jobject /* this */, jobject base_bitmap, jobject gainmap_bitmap,
+-    jint output_fd, jint quality, jint gainmap_quality, jbyteArray icc_profile,
+-    jbyteArray exif, jint base_color_gamut, jfloatArray ratio_min,
+-    jfloatArray ratio_max, jfloatArray gamma, jfloatArray epsilon_sdr,
+-    jfloatArray epsilon_hdr, jfloat display_ratio_sdr,
+-    jfloat display_ratio_hdr, jboolean use_base_color_space) {
+-  try {
+-    photon::JpegRGainmapMetadata metadata;
+-    if (output_fd < 0 ||
+-        !copyFloat3(env, ratio_min, &metadata.ratio_min) ||
+-        !copyFloat3(env, ratio_max, &metadata.ratio_max) ||
+-        !copyFloat3(env, gamma, &metadata.gamma) ||
+-        !copyFloat3(env, epsilon_sdr, &metadata.epsilon_sdr) ||
+-        !copyFloat3(env, epsilon_hdr, &metadata.epsilon_hdr)) {
+-      LOGE("JPEG_R packaging received an invalid output or gain map metadata");
+-      return 0;
+-    }
+-    metadata.display_ratio_sdr = display_ratio_sdr;
+-    metadata.display_ratio_hdr = display_ratio_hdr;
+-    metadata.use_base_color_space = use_base_color_space == JNI_TRUE;
+-
+-    const auto base_start = Clock::now();
+-    auto base = encodeJpeg(env, base_bitmap, quality, icc_profile, false);
+-    if (!base.data) {
+-      return 0;
+-    }
+-    const auto base_ms = elapsedMs(base_start);
+-
+-    const auto gainmap_start = Clock::now();
+-    const auto gainmap = encodeJpeg(env, gainmap_bitmap, gainmap_quality, nullptr, true);
+-    if (!gainmap.data) {
+-      return 0;
+-    }
+-    const auto gainmap_ms = elapsedMs(gainmap_start);
+-
+-    const auto package_start = Clock::now();
+-    std::vector<unsigned char> prefix;
+-    if (!buildExifPrefix(env, exif, base, &prefix)) {
+-      return 0;
+-    }
+-    unsigned char *base_data = base.data.get();
+-    size_t base_size = base.size;
+-    std::unique_ptr<unsigned char[]> base_with_exif;
+-    if (!prefix.empty()) {
+-      base_size = prefix.size() + base.size - 2;
+-      base_with_exif.reset(new unsigned char[base_size]);
+-      std::memcpy(base_with_exif.get(), prefix.data(), prefix.size());
+-      std::memcpy(base_with_exif.get() + prefix.size(), base_data + 2, base.size - 2);
+-      base_data = base_with_exif.get();
+-      base.data.reset();
+-    }
+-
+-    std::string error;
+-    const size_t bytes = photon::packageJpegR(
+-        base_data, base_size, gainmap.data.get(), gainmap.size, output_fd,
+-        base_color_gamut, metadata, &error);
+-    if (bytes == 0) {
+-      LOGE("JPEG_R packaging failed: %s", error.c_str());
+-      return 0;
+-    }
+-    LOGD("JPEG_R timing baseEncodeMs=%lld gainmapEncodeMs=%lld packageAndWriteMs=%lld",
+-         base_ms, gainmap_ms, elapsedMs(package_start));
+-    return static_cast<jlong>(bytes);
+-  } catch (const std::exception &error) {
+-    LOGE("JPEG_R export failed: %s", error.what());
+-    return 0;
+-  }
+-}
+-
+-extern "C" JNIEXPORT jboolean JNICALL
+-Java_com_hinnka_mycamera_processor_experimentc_original129_gallery_Iris27008JpegFdNative_isJpegRNative(
+-    JNIEnv *env, jobject /* this */, jstring path) {
+-  if (!path) {
+-    return JNI_FALSE;
+-  }
+-  const char *file_path = env->GetStringUTFChars(path, nullptr);
+-  if (!file_path) {
+-    return JNI_FALSE;
+-  }
+-  bool jpeg_r = false;
+-  try {
+-    jpeg_r = photon::isJpegRFile(file_path);
+-  } catch (const std::exception &error) {
+-    LOGE("JPEG_R validation failed: %s", error.what());
+-  }
+-  env->ReleaseStringUTFChars(path, file_path);
+-  return jpeg_r ? JNI_TRUE : JNI_FALSE;
+-}
+diff --git a/app/src/main/cpp/iris27008c_export/jpeg_r_encoder.cpp b/app/src/main/cpp/iris27008c_export/jpeg_r_encoder.cpp
+deleted file mode 100644
+index 3ff33130cedc4f5f22c1cd2eadb87f034ce9a608..0000000000000000000000000000000000000000
+--- a/app/src/main/cpp/iris27008c_export/jpeg_r_encoder.cpp
++++ /dev/null
+@@ -1,183 +0,0 @@
+-#include "jpeg_r_encoder.h"
+-
+-#include <cerrno>
+-#include <cstdio>
+-#include <limits>
+-#include <memory>
+-#include <unistd.h>
+-#include <vector>
+-
+-#include <ultrahdr_api.h>
+-
+-namespace photon {
+-namespace {
+-
+-struct EncoderDeleter {
+-  void operator()(uhdr_codec_private_t *encoder) const {
+-    if (encoder) {
+-      uhdr_release_encoder(encoder);
+-    }
+-  }
+-};
+-
+-using EncoderHandle = std::unique_ptr<uhdr_codec_private_t, EncoderDeleter>;
+-
+-bool readFile(const char *path, std::vector<unsigned char> *data) {
+-  if (!path || !data) {
+-    return false;
+-  }
+-
+-  FILE *file = fopen(path, "rb");
+-  if (!file) {
+-    return false;
+-  }
+-  if (fseek(file, 0, SEEK_END) != 0) {
+-    fclose(file);
+-    return false;
+-  }
+-  const long length = ftell(file);
+-  if (length <= 0 || fseek(file, 0, SEEK_SET) != 0) {
+-    fclose(file);
+-    return false;
+-  }
+-
+-  data->resize(static_cast<size_t>(length));
+-  const size_t bytes_read = fread(data->data(), 1, data->size(), file);
+-  const int close_result = fclose(file);
+-  return bytes_read == data->size() && close_result == 0;
+-}
+-
+-bool checkStatus(const uhdr_error_info_t &status, const char *operation,
+-                 std::string *error) {
+-  if (status.error_code == UHDR_CODEC_OK) {
+-    return true;
+-  }
+-  if (error) {
+-    *error = operation ? operation : "libultrahdr operation";
+-    if (status.has_detail && status.detail[0] != '\0') {
+-      *error += ": ";
+-      *error += status.detail;
+-    }
+-  }
+-  return false;
+-}
+-
+-uhdr_color_gamut_t sanitizeColorGamut(int color_gamut) {
+-  switch (color_gamut) {
+-  case UHDR_CG_BT_709:
+-    return UHDR_CG_BT_709;
+-  case UHDR_CG_DISPLAY_P3:
+-    return UHDR_CG_DISPLAY_P3;
+-  case UHDR_CG_BT_2100:
+-    return UHDR_CG_BT_2100;
+-  default:
+-    return UHDR_CG_UNSPECIFIED;
+-  }
+-}
+-
+-} // namespace
+-
+-bool writeJpegToFd(int output_fd, const unsigned char *data, size_t size) {
+-  if (output_fd < 0 || !data || size == 0) {
+-    return false;
+-  }
+-  while (size > 0) {
+-    const ssize_t written = write(output_fd, data, size);
+-    if (written < 0 && errno == EINTR) {
+-      continue;
+-    }
+-    if (written <= 0) {
+-      return false;
+-    }
+-    data += written;
+-    size -= static_cast<size_t>(written);
+-  }
+-  return true;
+-}
+-
+-size_t packageJpegR(unsigned char *base_jpeg, size_t base_size,
+-                    unsigned char *gainmap_jpeg, size_t gainmap_size,
+-                    int output_fd, int base_color_gamut,
+-                    const JpegRGainmapMetadata &metadata, std::string *error) {
+-  EncoderHandle encoder(uhdr_create_encoder());
+-  if (!encoder) {
+-    if (error) {
+-      *error = "failed to create libultrahdr encoder";
+-    }
+-    return 0;
+-  }
+-
+-  uhdr_compressed_image_t base{};
+-  base.data = base_jpeg;
+-  base.data_sz = base.capacity = base_size;
+-  base.cg = sanitizeColorGamut(base_color_gamut);
+-  base.ct = UHDR_CT_SRGB;
+-  base.range = UHDR_CR_FULL_RANGE;
+-
+-  uhdr_compressed_image_t gainmap{};
+-  gainmap.data = gainmap_jpeg;
+-  gainmap.data_sz = gainmap.capacity = gainmap_size;
+-  gainmap.cg = UHDR_CG_UNSPECIFIED;
+-  gainmap.ct = UHDR_CT_UNSPECIFIED;
+-  gainmap.range = UHDR_CR_UNSPECIFIED;
+-
+-  uhdr_gainmap_metadata_t gainmap_metadata{};
+-  for (size_t i = 0; i < 3; ++i) {
+-    gainmap_metadata.min_content_boost[i] = metadata.ratio_min[i];
+-    gainmap_metadata.max_content_boost[i] = metadata.ratio_max[i];
+-    gainmap_metadata.gamma[i] = metadata.gamma[i];
+-    gainmap_metadata.offset_sdr[i] = metadata.epsilon_sdr[i];
+-    gainmap_metadata.offset_hdr[i] = metadata.epsilon_hdr[i];
+-  }
+-  gainmap_metadata.hdr_capacity_min = metadata.display_ratio_sdr;
+-  gainmap_metadata.hdr_capacity_max = metadata.display_ratio_hdr;
+-  gainmap_metadata.use_base_cg = metadata.use_base_color_space ? 1 : 0;
+-
+-  if (!checkStatus(
+-          uhdr_enc_set_compressed_image(encoder.get(), &base, UHDR_BASE_IMG),
+-          "failed to set base JPEG", error) ||
+-      !checkStatus(uhdr_enc_set_gainmap_image(encoder.get(), &gainmap,
+-                                              &gainmap_metadata),
+-                   "failed to set gain map JPEG", error) ||
+-      !checkStatus(uhdr_enc_set_output_format(encoder.get(), UHDR_CODEC_JPG),
+-                   "failed to select JPEG_R output", error) ||
+-      !checkStatus(uhdr_encode(encoder.get()), "JPEG_R encoding failed",
+-                   error)) {
+-    return 0;
+-  }
+-
+-  const uhdr_compressed_image_t *encoded =
+-      uhdr_get_encoded_stream(encoder.get());
+-  if (!encoded || !encoded->data || encoded->data_sz == 0 ||
+-      encoded->data_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
+-    if (error) {
+-      *error = "libultrahdr returned an invalid JPEG_R stream";
+-    }
+-    return 0;
+-  }
+-  if (!is_uhdr_image(encoded->data, static_cast<int>(encoded->data_sz))) {
+-    if (error) {
+-      *error = "libultrahdr output failed JPEG_R validation";
+-    }
+-    return 0;
+-  }
+-  if (!writeJpegToFd(output_fd, static_cast<const unsigned char *>(encoded->data),
+-                     encoded->data_sz)) {
+-    if (error) {
+-      *error = "failed to write JPEG_R output";
+-    }
+-    return 0;
+-  }
+-  return encoded->data_sz;
+-}
+-
+-bool isJpegRFile(const char *path) {
+-  std::vector<unsigned char> data;
+-  if (!readFile(path, &data) ||
+-      data.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+-    return false;
+-  }
+-  return is_uhdr_image(data.data(), static_cast<int>(data.size())) != 0;
+-}
+-
+-} // namespace photon
+diff --git a/app/src/main/cpp/iris27008c_export/jpeg_r_encoder.h b/app/src/main/cpp/iris27008c_export/jpeg_r_encoder.h
+deleted file mode 100644
+index 0b89a31995d258d52b58499ec9b57d6c7ee09a76..0000000000000000000000000000000000000000
+--- a/app/src/main/cpp/iris27008c_export/jpeg_r_encoder.h
++++ /dev/null
+@@ -1,32 +0,0 @@
+-#ifndef PHOTON_JPEG_R_ENCODER_H
+-#define PHOTON_JPEG_R_ENCODER_H
+-
+-#include <array>
+-#include <cstddef>
+-#include <string>
+-
+-namespace photon {
+-
+-struct JpegRGainmapMetadata {
+-  std::array<float, 3> ratio_min{};
+-  std::array<float, 3> ratio_max{};
+-  std::array<float, 3> gamma{};
+-  std::array<float, 3> epsilon_sdr{};
+-  std::array<float, 3> epsilon_hdr{};
+-  float display_ratio_sdr = 1.0f;
+-  float display_ratio_hdr = 1.0f;
+-  bool use_base_color_space = true;
+-};
+-
+-bool writeJpegToFd(int output_fd, const unsigned char *data, size_t size);
+-
+-size_t packageJpegR(unsigned char *base_jpeg, size_t base_size,
+-                    unsigned char *gainmap_jpeg, size_t gainmap_size,
+-                    int output_fd, int base_color_gamut,
+-                    const JpegRGainmapMetadata &metadata, std::string *error);
+-
+-bool isJpegRFile(const char *path);
+-
+-} // namespace photon
+-
+-#endif // PHOTON_JPEG_R_ENCODER_H
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+index 42927517fb46960c55c9e648965a5b5fc0d3789a..3911141f52a80461879137bf4805d486c6d45d7c 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+@@ -111,8 +111,7 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+         val metadata = captureMetadata.withNoiseProfileSelection(noiseSelection)
+         val shutterCrop = physicalCrop.outputBounds
+         val previewRotation = Math.floorMod(output.rotationDegrees -
+-            (characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0) -
+-            (if (transaction.donorGeometry.opticalInverted) 180 else 0), 360)
++            (characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0), 360)
+         // Original CameraViewModel rotates the already display-oriented preview by this delta;
+         // the original matcher receives the identical delta and the physical front-lens mirror flag.
+         val originalPreview = transaction.previewThumbnail
+@@ -326,9 +325,7 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+                 },
+                 photonSharpenTuning = sharpenTuning,
+                 denoiseValue = Iris26975COriginalDonorEngine.DEFAULT_LUMA,
+-                // Photo has already applied the adjustable, SNR-adaptive RAW denoise pass.
+-                // Do not apply the legacy fixed chroma user-adjustment a second time.
+-                chromaDenoiseValue = if (photo1291) 0f else Iris26975COriginalDonorEngine.DEFAULT_CHROMA,
++                chromaDenoiseValue = Iris26975COriginalDonorEngine.DEFAULT_CHROMA,
+                 rawNoiseProfileId = noiseSelection.id,
+                 mgcTuningSnr = tuningSnr,
+                 embeddedDngRenderPlan = embeddedPlan,
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26977CPhysicalGeometry.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26977CPhysicalGeometry.kt
+index 83766ba99c359bf04b93c08907ae419c96f6a7cc..f1ef3497899d61223e214f6486b4f5f8ba94b1b0 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26977CPhysicalGeometry.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26977CPhysicalGeometry.kt
+@@ -16,7 +16,6 @@ object Iris26977CPhysicalGeometry {
+         val geometry: Iris26975COutputGeometry, internal val physicalCrop: RawPhysicalCrop,
+         internal val nativeOutputSize: Size?, internal val jpegCrop27003: Rect,
+         val jpegGeometry27003: Iris26975COutputGeometry, internal val jpegNativeSize27003: Size?,
+-        val opticalInverted: Boolean,
+     )
+     @JvmStatic fun freeze(width: Int, height: Int, characteristics: CameraCharacteristics,
+                          result: CaptureResult, rotation: Int): Frozen {
+@@ -26,8 +25,8 @@ object Iris26977CPhysicalGeometry {
+     /** The existing hardware crop remains the RAW/DNG/merge owner. Only JPEG finishing uses
+      * the remaining requested zoom; no second hardware crop and no smaller Sabre input.
+      */
+-    @JvmStatic @JvmOverloads fun freezePhotoZoom27003(width: Int, height: Int, characteristics: CameraCharacteristics,
+-        result: CaptureResult, rotation: Int, localZoom: Float, residualZoom: Float, opticalInverted: Boolean = false): Frozen {
++    @JvmStatic fun freezePhotoZoom27003(width: Int, height: Int, characteristics: CameraCharacteristics,
++        result: CaptureResult, rotation: Int, localZoom: Float, residualZoom: Float): Frozen {
+         require(localZoom.isFinite() && localZoom in 1f..30f && residualZoom.isFinite() && residualZoom in 1f..30f)
+         val crop = RawProcessor.resolveCameraRawPhysicalCrop(width, height, characteristics, result)
+         val nativeSize = RawDigitalZoomResampling.readPhysicalSize(
+@@ -58,6 +57,6 @@ object Iris26977CPhysicalGeometry {
+             rotation,geometry.outputWidth,geometry.outputHeight)
+         android.util.Log.i("Iris27003CZoom", "local=$localZoom residual=$residualZoom hardware=$r jpeg=$relative native=${geometry.outputWidth}x${geometry.outputHeight}")
+         return Frozen(geometry, crop, nativeSize, relative, jpegGeometry,
+-            if (jpegGeometry !== geometry) Size(nativeWidth,nativeHeight) else nativeSize, opticalInverted)
++            if (jpegGeometry !== geometry) Size(nativeWidth,nativeHeight) else nativeSize)
+     }
+ }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/ExifWriter.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/ExifWriter.kt
+index 2c21c5f9617157a4f1ab0978a292536d2c15e40c..e1b32f29062c780cc599227a7ef9adb975a7d8ce 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/ExifWriter.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/ExifWriter.kt
+@@ -90,7 +90,7 @@ object ExifWriter {
+         }
+     }
+ 
+-    internal fun extractJpegExifBlock(jpegBytes: ByteArray): ByteArray? {
++    private fun extractJpegExifBlock(jpegBytes: ByteArray): ByteArray? {
+         var offset = 2
+         if (jpegBytes.size < offset || jpegBytes[0] != 0xFF.toByte() || jpegBytes[1] != 0xD8.toByte()) {
+             return null
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/Iris27008JpegFdNative.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/Iris27008JpegFdNative.kt
+deleted file mode 100644
+index 96ada2803c3fccd981ca8c9567c8434b118518e1..0000000000000000000000000000000000000000
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/Iris27008JpegFdNative.kt
++++ /dev/null
+@@ -1,15 +0,0 @@
+-package com.hinnka.mycamera.processor.experimentc.original129.gallery
+-
+-import android.graphics.Bitmap
+-
+-/** ab5238bc9e26de0a7aa37abeaa2902fde4e8dec1 direct-descriptor native export.
+- * The legacy pinned path-based JNI signatures remain unchanged. */
+-internal object Iris27008JpegFdNative {
+-    val available: Boolean by lazy { runCatching { System.loadLibrary("iris27008cjpeg") }.isSuccess }
+-    external fun writeNative(bitmap: Bitmap, outputFd: Int, quality: Int, icc: ByteArray?, exif: ByteArray?): Long
+-    external fun writeJpegRNative(base: Bitmap, gainmap: Bitmap, outputFd: Int, quality: Int,
+-        gainmapQuality: Int, icc: ByteArray?, exif: ByteArray?, gamut: Int,
+-        ratioMin: FloatArray, ratioMax: FloatArray, gamma: FloatArray, epsilonSdr: FloatArray,
+-        epsilonHdr: FloatArray, displayRatioSdr: Float, displayRatioHdr: Float, useBaseColorSpace: Boolean): Long
+-    external fun isJpegRNative(path: String): Boolean
+-}
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/Jpeg444ExportEncoder.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/Jpeg444ExportEncoder.kt
+index 99eb716b80c6e0f8e271eb650ebe7839d0af97f6..f7e5dc43602362a988bf6df34d1a87533f1d6f64 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/Jpeg444ExportEncoder.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/gallery/Jpeg444ExportEncoder.kt
+@@ -1,12 +1,9 @@
+ package com.hinnka.mycamera.processor.experimentc.original129.gallery
+ 
+ import android.graphics.Bitmap
+-import android.graphics.BitmapFactory
+ import android.graphics.ColorSpace
+ import android.graphics.Gainmap
+ import android.os.Build
+-import android.os.ParcelFileDescriptor
+-import com.hinnka.mycamera.processor.experimentc.Iris26979CExif
+ import com.hinnka.mycamera.processor.experimentc.original129.camera.CaptureInfo
+ import com.hinnka.mycamera.processor.experimentc.original129.hdr.GainmapResult
+ import com.hinnka.mycamera.processor.experimentc.original129.utils.PLog
+@@ -55,19 +52,6 @@ object Jpeg444ExportEncoder {
+ 
+             outputFile.parentFile?.mkdirs()
+             val gainmap = gainmapResult?.gainmap
+-            // The direct path uses the same Iris EXIF callback and donor encoding parameters.
+-            // A failed metadata/container verification retires the private output before retry.
+-            if (captureInfo != null && baseExifWriter != null && Iris27008JpegFdNative.available) {
+-                val direct = runCatching {
+-                    writeDirect27008(source, outputFile, quality, iccProfile, gainmap, captureInfo, baseExifWriter)
+-                }.getOrElse { error ->
+-                    PLog.w(TAG, "27008 direct export unavailable: ${error.message}")
+-                    false
+-                }
+-                if (direct) return true
+-                if (outputFile.exists() && !outputFile.delete()) return false
+-                PLog.w(TAG, "27008 direct export rejected; retaining verified original encoder")
+-            }
+             val baseOutputFile = if (gainmap == null) {
+                 outputFile
+             } else {
+@@ -122,59 +106,6 @@ object Jpeg444ExportEncoder {
+         }
+     }
+ 
+-    private fun writeDirect27008(
+-        source: Bitmap, outputFile: File, quality: Int, icc: ByteArray?, gainmap: Gainmap?,
+-        info: CaptureInfo, baseExifWriter: (File) -> Unit,
+-    ): Boolean {
+-        if (gainmap != null) {
+-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+-            if (Build.VERSION.SDK_INT >= API_36 &&
+-                (gainmap.gainmapDirection != Gainmap.GAINMAP_DIRECTION_SDR_TO_HDR ||
+-                    gainmap.alternativeImagePrimaries != null)) return false
+-        }
+-        // Only a one-pixel JPEG is used to build EXIF, not a second full-sized base image.
+-        // Using the existing pinned writer and original callback preserves the Iris metadata owner.
+-        val sentinel = temporarySibling(outputFile, "27008_exif")
+-        val probe = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+-        val exif = try {
+-            if (!writeNative(probe, sentinel.absolutePath, 95, null)) return false
+-            baseExifWriter(sentinel)
+-            ExifWriter.extractJpegExifBlock(sentinel.readBytes()) ?: return false
+-        } finally {
+-            probe.recycle()
+-            sentinel.delete()
+-        }
+-        var converted: Bitmap? = null
+-        try {
+-            val bytes = ParcelFileDescriptor.open(outputFile,
+-                ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or
+-                    ParcelFileDescriptor.MODE_WRITE_ONLY).use { fd ->
+-                if (gainmap == null) {
+-                    Iris27008JpegFdNative.writeNative(source, fd.fd, quality.coerceIn(1,100), icc, exif)
+-                } else {
+-                    val contents = gainmap.gainmapContents
+-                    if (contents.isRecycled) return false
+-                    val bitmap = when (contents.config) {
+-                        Bitmap.Config.ALPHA_8, Bitmap.Config.ARGB_8888 -> contents
+-                        else -> contents.copy(Bitmap.Config.ARGB_8888, false)?.also { converted = it } ?: return false
+-                    }
+-                    Iris27008JpegFdNative.writeJpegRNative(source, bitmap, fd.fd,
+-                        quality.coerceIn(1,100), GAINMAP_JPEG_QUALITY, icc, exif, toUltraHdrColorGamut(source.colorSpace),
+-                        gainmap.ratioMin, gainmap.ratioMax, gainmap.gamma, gainmap.epsilonSdr, gainmap.epsilonHdr,
+-                        gainmap.minDisplayRatioForHdrTransition, gainmap.displayRatioForFullHdr, true)
+-                }
+-            }
+-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+-            BitmapFactory.decodeFile(outputFile.absolutePath, bounds)
+-            val success = bytes > 0L && bytes == outputFile.length() &&
+-                bounds.outWidth == source.width && bounds.outHeight == source.height &&
+-                source.width == info.imageWidth && source.height == info.imageHeight && Iris26979CExif.verify(outputFile, info) &&
+-                (gainmap == null || (Iris27008JpegFdNative.isJpegRNative(outputFile.absolutePath) && isJpegR(outputFile)))
+-            PLog.i(TAG, "27008 direct descriptor export success=$success bytes=$bytes gainmap=${gainmap != null}")
+-            return success
+-        } finally { converted?.recycle() }
+-    }
+-
+     fun isJpegR(file: File): Boolean {
+         return isSupported &&
+             file.isNonEmptyFile() &&
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/RawStackRuntimeDebug.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/RawStackRuntimeDebug.kt
+index 6ad8d9bc327c13a03fae8ea8d2ac77a6b7af9556..6a739afac54ebabe2fc6046089e69e4ba01656df 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/RawStackRuntimeDebug.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/RawStackRuntimeDebug.kt
+@@ -62,10 +62,6 @@ internal object RawStackRuntimeDebug {
+             SystemPropertiesUtil.get("debug.photon.mgc_denoise.diagnostics")
+                 ?.toBooleanStrictOrNull() == true
+ 
+-    /** Isolates default-denoise stages with explicit completion waits in debug captures. */
+-    val mgcDefaultDenoiseTimingEnabled: Boolean
+-        get() = enabled && SystemPropertiesUtil.get("debug.photon.mgc_denoise.timing") == "true"
+-
+     inline fun d(tag: String, message: () -> String) {
+         if (enabled) {
+             PLog.d(tag, message())
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcChromaDenoiseShaders.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcChromaDenoiseShaders.kt
+index 307d2e802f1a8a910bdf8eb3e2eceaee51e31860..0fe8a608825ccc85de718bac9db63eb754e105f4 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcChromaDenoiseShaders.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcChromaDenoiseShaders.kt
+@@ -216,10 +216,6 @@ internal object GlesMgcChromaDenoiseShaders {
+         uniform uvec2 uScaleUV;
+         uniform uint uOutlierThreshold;
+         uniform int uOutputMode;
+-        uniform int uBypass;
+-        uniform int uUseExtended;
+-        uniform highp float uUserGain;
+-        uniform highp vec3 uExtendedNoise;
+         layout(location = 0) out ivec4 oBlf;
+ 
+         const uint RECIP_LUT[16] = uint[16](
+@@ -260,7 +256,7 @@ internal object GlesMgcChromaDenoiseShaders {
+             return texelFetch(uSrc, q, 0).rgb;
+         }
+ 
+-        void accumulateTap(ivec3 center, ivec3 sampleValue, int threshold, highp float wideThreshold, int weight,
++        void accumulateTap(ivec3 center, ivec3 sampleValue, int threshold, int weight,
+                 inout ivec3 tight, inout ivec3 loose) {
+             ivec3 delta = abs(center - sampleValue);
+             uint dY = min(uint(delta.r), 37837u);
+@@ -268,16 +264,8 @@ internal object GlesMgcChromaDenoiseShaders {
+             uint dV = min((uint(delta.b) * uScaleUV.y) >> 8u, 37837u);
+             uint dist2 = dY * dY + dU * dU + dV * dV;
+             ivec3 weighted = weight * ivec3(sampleValue.g, sampleValue.b, 1);
+-            if (uUseExtended != 0) {
+-                highp vec3 wideDelta = vec3(float(delta.r), float(delta.g) * float(uScaleUV.x) / 256.0, float(delta.b) * float(uScaleUV.y) / 256.0);
+-                wideDelta = floor(wideDelta);
+-                highp float wideDist2 = dot(wideDelta, wideDelta);
+-                if (wideDist2 <= wideThreshold) tight += weighted;
+-                if (floor(wideDist2 * 0.25) <= wideThreshold) loose += weighted;
+-            } else {
+-                if (int(dist2) <= threshold) tight += weighted;
+-                if (int(dist2 >> 2u) <= threshold) loose += weighted;
+-            }
++            if (int(dist2) <= threshold) tight += weighted;
++            if (int(dist2 >> 2u) <= threshold) loose += weighted;
+         }
+ 
+         void main() {
+@@ -290,29 +278,9 @@ internal object GlesMgcChromaDenoiseShaders {
+             uvec3 strength = texelFetch(uStrength, sc, 0).rgb;
+ 
+             ivec3 center = fetchSrc(g);
+-            // A zero band is an identity bilateral operation. Keep any correction from
+-            // the other pyramid bands and retain the existing output-mode contract.
+-            if (uBypass != 0) {
+-                if (uOutputMode == 0) {
+-                    oBlf = ivec4(center, 0);
+-                } else {
+-                    ivec2 correction = center.gb - texelFetch(uReference, g, 0).gb;
+-                    if (uOutputMode == 1) correction = clamp(correction, ivec2(-32768), ivec2(32767));
+-                    oBlf = ivec4(correction, 0, 0);
+-                }
+-                return;
+-            }
+             int yPos = max(center.r, 0);
+             int ySqWrap = wrap16(yPos * yPos);
+ 
+-            highp float wideVariance = 0.0;
+-            if (uUseExtended != 0) {
+-                highp vec3 coeff = roundEven(uExtendedNoise);
+-                highp float readTerm = floor(float(strength.b) * coeff.x / 256.0);
+-                highp float shotTerm = floor(float(strength.g) * floor(float(yPos) * coeff.y / 256.0) / 256.0);
+-                highp float quadTerm = floor(float(strength.r) * floor(float(ySqWrap) * coeff.z / 65536.0) / 256.0);
+-                wideVariance = max(0.0, readTerm + shotTerm + quadTerm);
+-            }
+             int termRead = mulShift8Sat32(strength.b, uint(uReadCoeff));
+             int shotY = (yPos * uShotCoeff) >> 8;
+             int termShot = mulShift8Sat32(strength.g, uint(shotY));
+@@ -321,31 +289,22 @@ internal object GlesMgcChromaDenoiseShaders {
+             int threshold = satAdd32(satAdd32(termRead, termShot), termQuad);
+ 
+             // The center has zero distance and is already loaded for the noise threshold.
+-            ivec3 tight = (uUseExtended != 0 || threshold >= 0) ? 4 * ivec3(center.g, center.b, 1) : ivec3(0);
++            ivec3 tight = threshold >= 0 ? 4 * ivec3(center.g, center.b, 1) : ivec3(0);
+             ivec3 loose = tight;
+             int d = uStep;
+-            accumulateTap(center, fetchSrc(g + ivec2(-d, -d)), threshold, wideVariance, 1, tight, loose);
+-            accumulateTap(center, fetchSrc(g + ivec2(0, -d)), threshold, wideVariance, 2, tight, loose);
+-            accumulateTap(center, fetchSrc(g + ivec2(d, -d)), threshold, wideVariance, 1, tight, loose);
+-            accumulateTap(center, fetchSrc(g + ivec2(-d, 0)), threshold, wideVariance, 2, tight, loose);
+-            accumulateTap(center, fetchSrc(g + ivec2(d, 0)), threshold, wideVariance, 2, tight, loose);
+-            accumulateTap(center, fetchSrc(g + ivec2(-d, d)), threshold, wideVariance, 1, tight, loose);
+-            accumulateTap(center, fetchSrc(g + ivec2(0, d)), threshold, wideVariance, 2, tight, loose);
+-            accumulateTap(center, fetchSrc(g + ivec2(d, d)), threshold, wideVariance, 1, tight, loose);
++            accumulateTap(center, fetchSrc(g + ivec2(-d, -d)), threshold, 1, tight, loose);
++            accumulateTap(center, fetchSrc(g + ivec2(0, -d)), threshold, 2, tight, loose);
++            accumulateTap(center, fetchSrc(g + ivec2(d, -d)), threshold, 1, tight, loose);
++            accumulateTap(center, fetchSrc(g + ivec2(-d, 0)), threshold, 2, tight, loose);
++            accumulateTap(center, fetchSrc(g + ivec2(d, 0)), threshold, 2, tight, loose);
++            accumulateTap(center, fetchSrc(g + ivec2(-d, d)), threshold, 1, tight, loose);
++            accumulateTap(center, fetchSrc(g + ivec2(0, d)), threshold, 2, tight, loose);
++            accumulateTap(center, fetchSrc(g + ivec2(d, d)), threshold, 1, tight, loose);
+ 
+             ivec3 selected = uint(tight.b) > uOutlierThreshold ? tight : loose;
+             int inv = int(RECIP_LUT[clamp(selected.b, 1, 16) - 1]);
+             ivec2 sum = ivec2(selected.r, selected.g);
+             ivec2 filtered = clamp((sum * inv + ivec2(16384)) >> 15, ivec2(-32768), ivec2(32767));
+-            if (uUserGain < 1.0) {
+-                filtered = ivec2(roundEven(mix(vec2(center.gb), vec2(filtered), max(0.0, uUserGain))));
+-            } else if (uUserGain > 1.0 && selected.b >= 4) {
+-                highp float centerWeight = 4.0 / uUserGain;
+-                highp vec2 neighborSum = vec2(sum - 4 * center.gb);
+-                filtered = ivec2(clamp(roundEven((neighborSum + centerWeight * vec2(center.gb)) /
+-                    (float(selected.b - 4) + centerWeight)), vec2(-32768.0), vec2(32767.0)));
+-            }
+-
+             if (uOutputMode == 0) {
+                 oBlf = ivec4(center.r, filtered, 0);
+             } else {
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcDenoise.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcDenoise.kt
+index 8f33d6f3abca24e25c60a3c23f53a97bba253470..661563cb3cab1334d2bc4afc575a8c1af1a7da3f 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcDenoise.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcDenoise.kt
+@@ -43,7 +43,6 @@ internal class GlesMgcDenoise {
+         width: Int,
+         height: Int,
+         metadata: RawMetadata,
+-        timing: MgcDenoiseTiming,
+     ): MgcRawStackNoiseObservation? {
+         val tileSize = 8
+         if (width < tileSize || height < tileSize) return null
+@@ -51,103 +50,77 @@ internal class GlesMgcDenoise {
+         val gridHeight = minOf(64, height / tileSize)
+         val scratch = ScratchTextures()
+         try {
+-            timing.measure("noiseTileSubmit") {
+-                val destination = scratch.allocate(GLES30.GL_RGBA32UI, gridWidth, gridHeight, "MGC RAW noise tiles")
+-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+-                GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 4)
+-                GLES30.glDisable(GLES30.GL_BLEND)
+-                draw("rawNoiseTiles", destination, gridWidth, gridHeight) { p ->
+-                    bindTexture(p, "uSource", 0, source)
+-                    GLES30.glUniform2i(loc(p, "uInputSize"), width, height)
+-                    GLES30.glUniform2i(loc(p, "uTileGrid"), gridWidth, gridHeight)
+-                    GLES30.glUniform3fv(
+-                        loc(p, "uWhiteBalance"), 1,
+-                        Iris26998MgcGpuDenoiseConfig.normalizedRgbWhiteBalance(metadata.whiteBalanceGains), 0,
+-                    )
+-                }
++            val destination = scratch.allocate(GLES30.GL_RGBA32UI, gridWidth, gridHeight, "MGC RAW noise tiles")
++            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
++            GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 4)
++            GLES30.glDisable(GLES30.GL_BLEND)
++            draw("rawNoiseTiles", destination, gridWidth, gridHeight) { p ->
++                bindTexture(p, "uSource", 0, source)
++                GLES30.glUniform2i(loc(p, "uInputSize"), width, height)
++                GLES30.glUniform2i(loc(p, "uTileGrid"), gridWidth, gridHeight)
++                GLES30.glUniform3fv(
++                    loc(p, "uWhiteBalance"), 1,
++                    Iris26998MgcGpuDenoiseConfig.normalizedRgbWhiteBalance(metadata.whiteBalanceGains), 0,
++                )
+             }
+-            val wordCount = gridWidth * gridHeight * 4
+-            val readback = ByteBuffer.allocateDirect(wordCount * Int.SIZE_BYTES)
++            val samples = ByteBuffer.allocateDirect(gridWidth * gridHeight * 4 * Int.SIZE_BYTES)
+                 .order(ByteOrder.nativeOrder()).asIntBuffer()
+-            timing.awaitGpu("noiseTileGpuBoundary", ::checkGlError)
+-            timing.measure("noiseReadback") {
+-                GLES30.glReadPixels(
+-                    0, 0, gridWidth, gridHeight, GLES30.GL_RGBA_INTEGER, GLES30.GL_UNSIGNED_INT, readback,
+-                )
+-                checkGlError("RAW stack noise observation")
++            GLES30.glReadPixels(
++                0, 0, gridWidth, gridHeight, GLES30.GL_RGBA_INTEGER, GLES30.GL_UNSIGNED_INT, samples,
++            )
++            checkGlError("RAW stack noise observation")
++            val strength = metadata.mgcSpatialStrengthMap?.takeIf {
++                it.width == (width + 3) / 4 && it.height == (height + 3) / 4 &&
++                    it.q8.size == it.width * it.height
+             }
+-            val tiles = timing.measure("noiseDecode", trackThreadCpu = true) {
+-                val samples = IntArray(wordCount)
+-                // Android's direct buffer has a native call for each scalar get.
+-                readback.get(samples)
+-                decodeRawStackNoise(samples, gridWidth, gridHeight, width, height, metadata)
++            val lens = metadata.lensShadingMap?.takeIf {
++                metadata.lensShadingMapWidth > 0 && metadata.lensShadingMapHeight > 0 &&
++                    it.size.toLong() == metadata.lensShadingMapWidth.toLong() * metadata.lensShadingMapHeight * 4
+             }
+-            return timing.measure("noiseFit", trackThreadCpu = true) {
+-                MgcRawStackNoiseObservation.fit(tiles)
++            val lensGrid = lensShadingGridTransform(
++                metadata.lensShadingMapGrid, metadata.lensShadingMapWidth, metadata.lensShadingMapHeight,
++                width, height,
++            )
++            val tiles = ArrayList<MgcRawStackNoiseObservation.Tile>(gridWidth * gridHeight)
++            for (y in 0 until gridHeight) {
++                for (x in 0 until gridWidth) {
++                    val offset = (y * gridWidth + x) * 4
++                    val mean = Float.fromBits(samples[offset + 3]) / 16383f
++                    if (!mean.isFinite() || mean <= 0f) continue
++                    val centerX = ((2 * x + 1) * width / (2 * gridWidth)).coerceIn(4, width - 4)
++                    val centerY = ((2 * y + 1) * height / (2 * gridHeight)).coerceIn(4, height - 4)
++                    val q8 = strength?.let { it.q8[(centerY / 4) * it.width + centerX / 4].toInt() and 0xffff }
++                        ?: 256
++                    if (q8 == 0) continue
++                    val gain = if (lens != null) {
++                        val lx = (centerX * lensGrid[0] + lensGrid[2]).coerceIn(0f, metadata.lensShadingMapWidth - 1f)
++                        val ly = (centerY * lensGrid[1] + lensGrid[3]).coerceIn(0f, metadata.lensShadingMapHeight - 1f)
++                        sampleLensLumaGain(lens, metadata.lensShadingMapWidth, metadata.lensShadingMapHeight, lx, ly)
++                    } else 1f
++                    val signal = mean / gain
++                    if (!signal.isFinite() || signal <= 0f) continue
++                    val varianceScale = (256f / q8) / (16383f * 16383f * gain * gain)
++                    val variance = FloatArray(3)
++                    val differenceVariance = FloatArray(3)
++                    for (channel in 0..2) {
++                        val packed = samples[offset + channel]
++                        val sigma = Half.toFloat(packed.toShort())
++                        val diffSigma = Half.toFloat((packed ushr 16).toShort())
++                        variance[channel] = sigma * sigma * varianceScale
++                        differenceVariance[channel] = diffSigma * diffSigma * varianceScale
++                    }
++                    if (variance.all(Float::isFinite) && differenceVariance.all(Float::isFinite)) {
++                        tiles += MgcRawStackNoiseObservation.Tile(signal, variance, differenceVariance)
++                    }
++                }
+             }
++            return MgcRawStackNoiseObservation.fit(tiles)
+         } finally {
+             resetBindings()
+             scratch.close()
+         }
+     }
+ 
+-    private fun decodeRawStackNoise(
+-        samples: IntArray,
+-        gridWidth: Int,
+-        gridHeight: Int,
+-        width: Int,
+-        height: Int,
+-        metadata: RawMetadata,
+-    ): MgcRawStackNoiseObservation.Tiles {
+-        val strength = metadata.mgcSpatialStrengthMap?.takeIf {
+-            it.width == (width + 3) / 4 && it.height == (height + 3) / 4 &&
+-                it.q8.size == it.width * it.height
+-        }
+-        val lensWidth = metadata.lensShadingMapWidth
+-        val lensHeight = metadata.lensShadingMapHeight
+-        val lens = metadata.lensShadingMap?.takeIf {
+-            lensWidth > 0 && lensHeight > 0 && it.size.toLong() == lensWidth.toLong() * lensHeight * 4
+-        }
+-        val lensGrid = lensShadingGridTransform(metadata.lensShadingMapGrid, lensWidth, lensHeight, width, height)
+-        val centerXs = IntArray(gridWidth) { x -> ((2 * x + 1) * width / (2 * gridWidth)).coerceIn(4, width - 4) }
+-        val tiles = MgcRawStackNoiseObservation.Tiles(gridWidth * gridHeight)
+-        val variance = FloatArray(3)
+-        val differenceVariance = FloatArray(3)
+-        for (y in 0 until gridHeight) {
+-            val centerY = ((2 * y + 1) * height / (2 * gridHeight)).coerceIn(4, height - 4)
+-            val lensY = if (lens != null) {
+-                (centerY * lensGrid[1] + lensGrid[3]).coerceIn(0f, lensHeight - 1f)
+-            } else 0f
+-            for (x in 0 until gridWidth) {
+-                val offset = (y * gridWidth + x) * 4
+-                val mean = Float.fromBits(samples[offset + 3]) / 16383f
+-                if (!mean.isFinite() || mean <= 0f) continue
+-                val centerX = centerXs[x]
+-                val q8 = strength?.let { it.q8[(centerY / 4) * it.width + centerX / 4].toInt() and 0xffff }
+-                    ?: 256
+-                if (q8 == 0) continue
+-                val gain = if (lens != null) {
+-                    val lensX = (centerX * lensGrid[0] + lensGrid[2]).coerceIn(0f, lensWidth - 1f)
+-                    sampleLensLumaGain(lens, lensWidth, lensHeight, lensX, lensY)
+-                } else 1f
+-                val signal = mean / gain
+-                if (!signal.isFinite() || signal <= 0f) continue
+-                val varianceScale = (256f / q8) / (16383f * 16383f * gain * gain)
+-                for (channel in 0..2) {
+-                    val packed = samples[offset + channel]
+-                    val sigma = Half.toFloat(packed.toShort())
+-                    val diffSigma = Half.toFloat((packed ushr 16).toShort())
+-                    variance[channel] = sigma * sigma * varianceScale
+-                    differenceVariance[channel] = diffSigma * diffSigma * varianceScale
+-                }
+-                if (variance.all(Float::isFinite) && differenceVariance.all(Float::isFinite)) {
+-                    tiles.add(signal, variance, differenceVariance)
+-                }
+-            }
+-        }
+-        return tiles
+-    }
+-
+     private fun sampleLensLumaGain(lens: FloatArray, width: Int, height: Int, x: Float, y: Float): Float {
+         fun luma(ix: Int, iy: Int): Float {
+             val index = (iy * width + ix) * 4
+@@ -213,7 +186,6 @@ internal class GlesMgcDenoise {
+                 responseOffset = config.responseOffset,
+                 responseCosineOffset = config.responseCosineOffset,
+                 strength = it.strength,
+-                userBandGain = it.userBandGain,
+                 outlierDistance = it.outlierDistance,
+                 revertFactor = it.revertFactor,
+             )
+@@ -224,7 +196,6 @@ internal class GlesMgcDenoise {
+                 responseOffset = config.responseOffset,
+                 responseCosineOffset = config.responseCosineOffset,
+                 strength = it.strength,
+-                userBandGain = it.userBandGain,
+                 outlierThreshold = it.outlierThreshold,
+             )
+         }
+@@ -235,7 +206,6 @@ internal class GlesMgcDenoise {
+                 responseOffset = config.responseOffset,
+                 responseCosineOffset = config.responseCosineOffset,
+                 strength = it.strength,
+-                userBandGain = it.userBandGain,
+                 outlierThreshold = it.outlierThreshold,
+             )
+         }
+@@ -248,15 +218,7 @@ internal class GlesMgcDenoise {
+             ensurePlaceholders()
+             // 1. Convert source RGBA16F -> padded Q14 S16 Y or YUV.
+             val yuvFormat = if (chromaConfig != null) GLES30.GL_RGBA16I else GLES30.GL_R16I
+-            // When luma writes its own YUV output, the initial YUV storage can become the
+-            // chroma reconstruction target. Only its logical extent is used until then.
+-            val chromaReconHalo = if (lumaConfig != null && chromaConfig != null) {
+-                GlesMgcChromaDenoiseShaders.RECON_HALO
+-            } else 0
+-            val initYuv = scratch.allocate(
+-                yuvFormat, paddedW + 2 * chromaReconHalo, paddedH + 2 * chromaReconHalo,
+-                "MGC denoise init YUV",
+-            )
++            val initYuv = scratch.allocate(yuvFormat, paddedW, paddedH, "MGC denoise init YUV")
+             draw("rgbToYuv", initYuv, paddedW, paddedH) { p ->
+                 bindTexture(p, "uSource", 0, source)
+                 GLES30.glUniform2i(loc(p, "uSourceMax"), width - 1, height - 1)
+@@ -354,9 +316,7 @@ internal class GlesMgcDenoise {
+                 runChromaPyramid(
+                     scratch = scratch,
+                     inputTex = chromaInputTex,
+-                    // Level 0 finishes reading its input during reconstruction, before the
+-                    // final bilateral pass writes the result back into that allocation.
+-                    outputTex = chromaInputTex,
++                    outputTex = initYuv,
+                     width = paddedW,
+                     height = paddedH,
+                     strengthTex = strengthTex,
+@@ -364,9 +324,9 @@ internal class GlesMgcDenoise {
+                     strengthH = strengthH,
+                     log2StrengthDecimation = 2,
+                     params = chromaFullParams,
+-                    reconstructionScratch = if (lumaOutTex != 0) initYuv else 0,
+                 )
+-                finalYuvTex = chromaInputTex
++                finalYuvTex = initYuv
++                scratch.discard(lumaOutTex)
+ 
+                 if (chromaLowParams != null) {
+                     lowW = paddedW shr lowFreqLog2
+@@ -652,7 +612,6 @@ internal class GlesMgcDenoise {
+         log2StrengthDecimation: Int,
+         params: MgcChromaNoiseModel.PyramidParams,
+         lowBaseline: Int = 0,
+-        reconstructionScratch: Int = 0,
+     ) {
+         val w = IntArray(4) { level -> width shr level }
+         val h = IntArray(4) { level -> height shr level }
+@@ -669,11 +628,9 @@ internal class GlesMgcDenoise {
+ 
+         val reconHalo = GlesMgcChromaDenoiseShaders.RECON_HALO
+         val blf0Halo = GlesMgcChromaDenoiseShaders.BLF0_HALO
+-        val recon = if (reconstructionScratch != 0) reconstructionScratch else {
+-            scratch.allocate(
+-                GLES30.GL_RGBA16I, width + 2 * reconHalo, height + 2 * reconHalo, "MGC chroma recon",
+-            )
+-        }
++        val recon = scratch.allocate(
++            GLES30.GL_RGBA16I, width + 2 * reconHalo, height + 2 * reconHalo, "MGC chroma recon",
++        )
+         val blf0 = scratch.allocate(
+             GLES30.GL_RGBA16I, width + 2 * blf0Halo, height + 2 * blf0Halo, "MGC chroma blf0",
+         )
+@@ -778,10 +735,6 @@ internal class GlesMgcDenoise {
+         GLES30.glUniform1i(loc(program, "uShotCoeff"), coeffs.shotCoeff)
+         GLES30.glUniform1i(loc(program, "uQuadCoeff"), coeffs.quadCoeff)
+         GLES30.glUniform1ui(loc(program, "uOutlierQ4"), coeffs.outlierQ4)
+-        GLES30.glUniform1i(loc(program, "uBypass"), if (coeffs.bypass) 1 else 0)
+-        GLES30.glUniform1i(loc(program, "uUseExtended"), if (coeffs.useExtended) 1 else 0)
+-        GLES30.glUniform1f(loc(program, "uUserGain"), coeffs.userGain)
+-        GLES30.glUniform3f(loc(program, "uExtendedNoise"), coeffs.extendedRead, coeffs.extendedShot, coeffs.extendedQuad)
+     }
+ 
+     private fun bindChromaBlfUniforms(
+@@ -813,10 +766,6 @@ internal class GlesMgcDenoise {
+         GLES30.glUniform1i(loc(program, "uQuadCoeff"), coeffs.quadCoeff)
+         GLES30.glUniform2ui(loc(program, "uScaleUV"), coeffs.scaleU, coeffs.scaleV)
+         GLES30.glUniform1ui(loc(program, "uOutlierThreshold"), coeffs.outlierThreshold)
+-        GLES30.glUniform1i(loc(program, "uBypass"), if (coeffs.bypass) 1 else 0)
+-        GLES30.glUniform1i(loc(program, "uUseExtended"), if (coeffs.useExtended) 1 else 0)
+-        GLES30.glUniform1f(loc(program, "uUserGain"), coeffs.userGain)
+-        GLES30.glUniform3f(loc(program, "uExtendedNoise"), coeffs.extendedRead, coeffs.extendedShot, coeffs.extendedQuad)
+     }
+ 
+     private fun draw(pass: String, target: Int, width: Int, height: Int, setup: (Int) -> Unit) {
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcLumaDenoiseShaders.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcLumaDenoiseShaders.kt
+index bbaebd0dedf9c3cd902fbfb6de4e8ae0c0da299c..e6eeb7d3b16f1d9cd052302d33461e1401e30871 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcLumaDenoiseShaders.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcLumaDenoiseShaders.kt
+@@ -227,10 +227,6 @@ internal object GlesMgcLumaDenoiseShaders {
+         uniform int uShotCoeff;
+         uniform int uQuadCoeff;
+         uniform uint uOutlierQ4;
+-        uniform int uBypass;
+-        uniform int uUseExtended;
+-        uniform highp float uUserGain;
+-        uniform highp vec3 uExtendedNoise;
+ 
+         const uint RECIP_LUT[13] = uint[13](
+             8192u, 6554u, 5461u, 4681u, 4096u, 3641u, 3277u,
+@@ -341,11 +337,6 @@ internal object GlesMgcLumaDenoiseShaders {
+         }
+ 
+         int filterLuma(ivec2 g, uvec3 strength, int step, bool clampSource) {
+-            if (uBypass != 0) {
+-                ivec2 source = g - uSrcOrigin;
+-                if (clampSource) source = clamp(source, ivec2(0), uSrcMax);
+-                return texelFetch(uSrc, source, 0).r;
+-            }
+             // All nine 3x3 patches fit in this shared 5x5 neighborhood.
+             ivec2 source = g - uSrcOrigin;
+             int twice = 2 * step;
+@@ -372,21 +363,13 @@ internal object GlesMgcLumaDenoiseShaders {
+             int yPos = max(ySig, 0);
+             int ySqWrap = wrap16(yPos * yPos);
+ 
+-            highp float wideVariance = 0.0;
+-            if (uUseExtended != 0) {
+-                highp vec3 coeff = roundEven(uExtendedNoise);
+-                highp float readTerm = floor(float(strength.b) * coeff.x / 256.0);
+-                highp float shotTerm = floor(float(strength.g) * floor(float(yPos) * coeff.y / 256.0) / 256.0);
+-                highp float quadTerm = floor(float(strength.r) * floor(float(ySqWrap) * coeff.z / 65536.0) / 256.0);
+-                wideVariance = max(0.0, readTerm + shotTerm + quadTerm);
+-            }
+             int termRead = mulShift8Sat32(strength.b, uint(uReadCoeff));
+             int shotY = (yPos * uShotCoeff) >> 8;
+             int termShot = mulShift8Sat32(strength.g, uint(shotY));
+             int quadY2 = (ySqWrap * uQuadCoeff) >> 16;
+             int termQuad = int(uint(quadY2) * strength.r) >> 8;
+             int variance = satAdd32(satAdd32(termRead, termShot), termQuad);
+-            uint sigma = uUseExtended != 0 ? uint(min(65535.0, floor(sqrt(wideVariance)))) : fastSqrtU16(variance);
++            uint sigma = fastSqrtU16(variance);
+ 
+             ivec3 top = r1.center;
+             ivec3 middle = r2.center;
+@@ -404,19 +387,7 @@ internal object GlesMgcLumaDenoiseShaders {
+             bool use1 = uint(totals.b + 4) > uOutlierQ4;
+             int inv = int(RECIP_LUT[use1 ? totals.b : totals.a]);
+             int total = (use1 ? totals.r : totals.g) + 4 * yc;
+-            int nativeFiltered = clamp((total * inv + 16384) >> 15, -32768, 32767);
+-            if (uUserGain < 1.0) {
+-                return int(roundEven(mix(float(yc), float(nativeFiltered), max(0.0, uUserGain))));
+-            }
+-            if (uUserGain > 1.0) {
+-                // Continue the same branch's convex average once all taps are admitted.
+-                highp float centerWeight = 4.0 / uUserGain;
+-                int count = use1 ? totals.b : totals.a;
+-                int sum = use1 ? totals.r : totals.g;
+-                return int(clamp(roundEven((float(sum) + centerWeight * float(yc)) /
+-                    (float(count) + centerWeight)), -32768.0, 32767.0));
+-            }
+-            return nativeFiltered;
++            return clamp((total * inv + 16384) >> 15, -32768, 32767);
+         }
+     """.trimIndent()
+ 
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt
+index 959a5fe9e449aa608420d3065f704b05d499fa6f..bdaba1cd3126ed2d0473cef887c0ba116b80c2fe 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt
+@@ -71,7 +71,6 @@ internal object Iris26998MgcGpuDenoiseConfig {
+         val strength: FloatArray,
+         val outlierDistance: FloatArray,
+         val revertFactor: FloatArray,
+-        val userBandGain: FloatArray = FloatArray(5) { 1f },
+     )
+ 
+     data class ChromaDenoiseConfig(
+@@ -80,7 +79,6 @@ internal object Iris26998MgcGpuDenoiseConfig {
+         val outlierThreshold: FloatArray,
+         val lowFrequencyLog2: Int,
+         val chromaMedianFilterType: Int,
+-        val userBandGain: FloatArray = FloatArray(5) { 1f },
+     )
+ 
+     data class GpuDenoiseConfig(
+@@ -170,13 +168,12 @@ internal object Iris26998MgcGpuDenoiseConfig {
+         observedStackNoise: MgcRawStackNoiseObservation? = null,
+         lumaBands1291: FloatArray = FloatArray(5) { 1f },
+         chromaBands1291: FloatArray = FloatArray(5) { 1f },
+-        adjustablePhoto27008: Boolean = false,
+     ): GpuDenoiseConfig? {
+         require(lumaBands1291.size == 5 && chromaBands1291.size == 5 && (lumaBands1291 + chromaBands1291).all { it.isFinite() && it in 0f..16f })
+         val finiteLumaScale = DenoiseStrength.clamp(lumaStrengthScale)
+         val finiteChromaScale = DenoiseStrength.clamp(chromaStrengthScale)
+-        val lumaEnabled = finiteLumaScale > 0f && lumaBands1291.any { it > 0f }
+-        val chromaEnabled = finiteChromaScale > 0f && chromaBands1291.any { it > 0f }
++        val lumaEnabled = finiteLumaScale > 0f
++        val chromaEnabled = finiteChromaScale > 0f
+         if (!initialized || (!lumaEnabled && !chromaEnabled) ||
+             !outputScale.isFinite() || outputScale <= 0f
+         ) {
+@@ -266,12 +263,9 @@ internal object Iris26998MgcGpuDenoiseConfig {
+             }
+             val lumaTuning = applyCoreDenoiseScales(
+                 tuning = interpolateTuning(effectiveSnr, selectedLumaPoints),
+-                globalStrengthScale = if (adjustablePhoto27008) 1f else finiteLumaScale,
++                globalStrengthScale = finiteLumaScale,
+                 strengthLevelScales = coreTuning.denoise.lumaStrengthScale.toFloatArray()
+-                    .multiplyLevels(captureScales?.lumaStrength).multiplyLevels(if (!adjustablePhoto27008) lumaBands1291 else FloatArray(5) {
+-                        val gain = finiteLumaScale * lumaBands1291[it]
+-                        if (gain == 0f) 0f else maxOf(1f, gain)
+-                    }),
++                    .multiplyLevels(captureScales?.lumaStrength).multiplyLevels(lumaBands1291),
+                 revertLevelScales = coreTuning.denoise.detailReconstructionScale.toFloatArray()
+                     .multiplyLevels(captureScales?.lumaRevert),
+                 outlierLevelScales = coreTuning.denoise.outlierRejectionScale.toFloatArray(),
+@@ -287,19 +281,15 @@ internal object Iris26998MgcGpuDenoiseConfig {
+                 strength = lumaTuning.strength,
+                 outlierDistance = lumaTuning.outlierDistance,
+                 revertFactor = lumaTuning.revertFactor,
+-                userBandGain = FloatArray(5) { if (adjustablePhoto27008) finiteLumaScale * lumaBands1291[it] else 1f },
+             )
+         } else null
+ 
+         val chromaConfig = if (chromaEnabled) {
+             val chromaTuning = applyCoreDenoiseScales(
+                 tuning = interpolateTuning(effectiveSnr, chromaTuningPoints),
+-                globalStrengthScale = if (adjustablePhoto27008) 1f else finiteChromaScale,
++                globalStrengthScale = finiteChromaScale,
+                 strengthLevelScales = coreTuning.denoise.chromaStrengthScale.toFloatArray()
+-                    .multiplyLevels(captureScales?.chromaStrength).multiplyLevels(if (!adjustablePhoto27008) chromaBands1291 else FloatArray(5) {
+-                        val gain = finiteChromaScale * chromaBands1291[it]
+-                        if (gain == 0f) 0f else maxOf(1f, gain)
+-                    }),
++                    .multiplyLevels(captureScales?.chromaStrength).multiplyLevels(chromaBands1291),
+                 revertLevelScales = FloatArray(5) { 1f },
+                 outlierLevelScales = FloatArray(5) { 1f },
+             )
+@@ -321,7 +311,6 @@ internal object Iris26998MgcGpuDenoiseConfig {
+                 outlierThreshold = chromaTuning.outlierDistance,
+                 lowFrequencyLog2 = lowFrequencyLog2,
+                 chromaMedianFilterType = coreTuning.denoise.chromaMedianFilterType,
+-                userBandGain = FloatArray(5) { if (adjustablePhoto27008) finiteChromaScale * chromaBands1291[it] else 1f },
+             )
+         } else null
+ 
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcChromaNoiseModel.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcChromaNoiseModel.kt
+index 66840ea34bb1b7595f5d3c591a54db22e7b64e86..976dfcaf1f219c32289cb6d6f28f7c5e238cc338 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcChromaNoiseModel.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcChromaNoiseModel.kt
+@@ -55,12 +55,6 @@ internal object MgcChromaNoiseModel {
+         val scaleU: Int,
+         val scaleV: Int,
+         val outlierThreshold: Int,
+-        val bypass: Boolean = false,
+-        val extendedRead: Float = readCoeff.toFloat(),
+-        val extendedShot: Float = shotCoeff.toFloat(),
+-        val extendedQuad: Float = quadCoeff.toFloat(),
+-        val useExtended: Boolean = false,
+-        val userGain: Float = 1f,
+     )
+ 
+     /** Complete 4-level x 2-branch parameter table for one pyramid invocation. */
+@@ -153,10 +147,8 @@ internal object MgcChromaNoiseModel {
+         responseCosineOffset: Float,
+         strength: FloatArray,
+         outlierThreshold: FloatArray,
+-        userBandGain: FloatArray = FloatArray(5) { 1f },
+     ): PyramidParams {
+         require(strength.size == 5 && outlierThreshold.size == 5)
+-        require(userBandGain.size == 5 && userBandGain.all { it.isFinite() && it in 0f..32f })
+         val spectrum = noise.correlation.copyOf()
+         val currentRead = FloatArray(3) { c -> max(noise.read[c], 0f) }
+         var currentShot = max(noise.sharedShot, 0f)
+@@ -190,12 +182,6 @@ internal object MgcChromaNoiseModel {
+                     scaleU = floatToU16Rne(su),
+                     scaleV = floatToU16Rne(sv),
+                     outlierThreshold = outlier,
+-                    bypass = userBandGain[tuningLevel] == 0f,
+-                    extendedRead = rY,
+-                    extendedShot = shot * 256f,
+-                    extendedQuad = quad * 65536f,
+-                    useExtended = userBandGain[tuningLevel] != 1f && requiresExtended(rY, shot * 256f, quad * 65536f),
+-                    userGain = userBandGain[tuningLevel],
+                 )
+             }
+             val coeffScale = filterAndDecimateSpectrum(spectrum, CHROMA_PYRAMID_FILTER)
+@@ -279,12 +265,6 @@ internal object MgcChromaNoiseModel {
+         return convScale * (dsEnergy * dsEnergy)
+     }
+ 
+-    // Keep the original quantized path whenever its ABI can represent the coefficients.
+-    internal fun requiresExtended(read: Float, shot: Float, quad: Float): Boolean {
+-        require(read.isFinite() && shot.isFinite() && quad.isFinite())
+-        return read >= 2147483648f || shot > 32767f || quad > 32767f
+-    }
+-
+     internal fun roundNearestEven(x: Float): Float = Math.rint(x.toDouble()).toFloat()
+ 
+     internal fun floatToU16Rne(x: Float): Int {
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcDenoiseTiming.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcDenoiseTiming.kt
+deleted file mode 100644
+index bdc6ba69101de357e01b86d95a126c9877538723..0000000000000000000000000000000000000000
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcDenoiseTiming.kt
++++ /dev/null
+@@ -1,35 +0,0 @@
+-package com.hinnka.mycamera.processor.experimentc.original129.raw
+-
+-import android.os.Debug
+-import com.hinnka.mycamera.processor.experimentc.original129.processor.GlesGpuCompletion
+-
+-/** Capture-local diagnostic scopes. GPU boundaries include the wall time of fence submission and wait. */
+-internal class MgcDenoiseTiming(val enabled: Boolean) {
+-    private val fields = if (enabled) ArrayList<String>() else null
+-
+-    inline fun <T> measure(stage: String, trackThreadCpu: Boolean = false, block: () -> T): T {
+-        if (!enabled) return block()
+-        val startNs = System.nanoTime()
+-        val cpuStartNs = if (trackThreadCpu) Debug.threadCpuTimeNanos() else -1L
+-        try {
+-            return block()
+-        } finally {
+-            val cpuEndNs = if (cpuStartNs >= 0L) Debug.threadCpuTimeNanos() else -1L
+-            record(stage, System.nanoTime() - startNs)
+-            if (cpuStartNs >= 0L && cpuEndNs >= cpuStartNs) {
+-                record("${stage}Cpu", cpuEndNs - cpuStartNs)
+-            }
+-        }
+-    }
+-
+-    fun awaitGpu(stage: String, checkGlError: (String) -> Unit) {
+-        if (!enabled) return
+-        measure(stage) { GlesGpuCompletion.awaitSubmittedWork("MGC denoise $stage", checkGlError) }
+-    }
+-
+-    fun logFields(): String = fields?.joinToString(" ").orEmpty()
+-
+-    private fun record(stage: String, elapsedNs: Long) {
+-        fields?.add("${stage}Ms=${elapsedNs / 1_000_000L}")
+-    }
+-}
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcLumaNoiseModel.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcLumaNoiseModel.kt
+index b174cc224b7461d9bffd3403d281d2596872296a..5683ad008b2a757f8d092412313bbea9bc03781f 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcLumaNoiseModel.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcLumaNoiseModel.kt
+@@ -41,12 +41,6 @@ internal object MgcLumaNoiseModel {
+         val shotCoeff: Int,
+         val quadCoeff: Int,
+         val outlierQ4: Int,
+-        val bypass: Boolean = false,
+-        val extendedRead: Float = readCoeff.toFloat(),
+-        val extendedShot: Float = shotCoeff.toFloat(),
+-        val extendedQuad: Float = quadCoeff.toFloat(),
+-        val useExtended: Boolean = false,
+-        val userGain: Float = 1f,
+     )
+ 
+     /** Complete fixed-point uniforms for one pyramid level (branch 0, branch 1, revert). */
+@@ -129,10 +123,8 @@ internal object MgcLumaNoiseModel {
+         strength: FloatArray,
+         outlierDistance: FloatArray,
+         revertFactor: FloatArray,
+-        userBandGain: FloatArray = FloatArray(5) { 1f },
+     ): PyramidParams {
+         require(strength.size == 5 && outlierDistance.size == 5 && revertFactor.size == 5)
+-        require(userBandGain.size == 5 && userBandGain.all { it.isFinite() && it in 0f..32f })
+         val spectrum = noise.correlation.copyOf()
+         var currentRead = max(noise.read, 0f)
+         var currentShot = max(noise.shot, 0f)
+@@ -161,24 +153,12 @@ internal object MgcLumaNoiseModel {
+                 shotCoeff = MgcChromaNoiseModel.floatToS16Rne(currentShot * downsampledScale * 256f),
+                 quadCoeff = MgcChromaNoiseModel.floatToS16Rne(currentQuad * downsampledScale * 65536f),
+                 outlierQ4 = outlierQ4,
+-                bypass = userBandGain[level + 1] == 0f,
+-                extendedRead = currentRead * downsampledScale,
+-                extendedShot = currentShot * downsampledScale * 256f,
+-                extendedQuad = currentQuad * downsampledScale * 65536f,
+-                useExtended = userBandGain[level + 1] != 1f && MgcChromaNoiseModel.requiresExtended(currentRead * downsampledScale, currentShot * downsampledScale * 256f, currentQuad * downsampledScale * 65536f),
+-                userGain = userBandGain[level + 1],
+             )
+             val b1 = BranchCoeffs(
+                 readCoeff = MgcChromaNoiseModel.floatToS32Rne(currentRead * nativeScale),
+                 shotCoeff = MgcChromaNoiseModel.floatToS16Rne(currentShot * nativeScale * 256f),
+                 quadCoeff = MgcChromaNoiseModel.floatToS16Rne(currentQuad * nativeScale * 65536f),
+                 outlierQ4 = outlierQ4,
+-                bypass = userBandGain[level] == 0f,
+-                extendedRead = currentRead * nativeScale,
+-                extendedShot = currentShot * nativeScale * 256f,
+-                extendedQuad = currentQuad * nativeScale * 65536f,
+-                useExtended = userBandGain[level] != 1f && MgcChromaNoiseModel.requiresExtended(currentRead * nativeScale, currentShot * nativeScale * 256f, currentQuad * nativeScale * 65536f),
+-                userGain = userBandGain[level],
+             )
+             val rev = revertFactor[level]
+             val params = LevelParams(
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcRawStackNoiseObservation.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcRawStackNoiseObservation.kt
+index e58c3eb57c960f96e053bf6f78baa22400d46e34..909c597458f41b2934ae30903b9437ac262ca3f3 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcRawStackNoiseObservation.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcRawStackNoiseObservation.kt
+@@ -14,32 +14,12 @@ internal data class MgcRawStackNoiseObservation(
+     val chroma: MgcChromaNoiseModel.Q14ChromaNoise,
+     val tileCount: Int,
+ ) {
+-    /** Tile signals and noise before the relative merge multiplier and lens shading. */
+-    class Tiles(capacity: Int) {
+-        private val signals = FloatArray(capacity)
+-        private val variances = FloatArray(capacity * 3)
+-        private val differenceVariances = FloatArray(capacity * 3)
+-        var size = 0
+-            private set
+-
+-        fun add(signal: Float, variance: FloatArray, differenceVariance: FloatArray) {
+-            signals[size] = signal
+-            val offset = size * 3
+-            variance.copyInto(variances, offset, endIndex = 3)
+-            differenceVariance.copyInto(differenceVariances, offset, endIndex = 3)
+-            size++
+-        }
+-
+-        fun signal(tile: Int): Float = signals[tile]
+-        fun variance(tile: Int, channel: Int): Float = variances[tile * 3 + channel]
+-        fun differenceVariance(tile: Int, channel: Int): Float = differenceVariances[tile * 3 + channel]
+-
+-        fun shadowQuartile(): Double {
+-            val orderedSignals = signals.copyOf(size)
+-            orderedSignals.sort()
+-            return orderedSignals[size / 4].toDouble()
+-        }
+-    }
++    /** Tile signal and noise before the relative merge multiplier and lens shading. */
++    data class Tile(
++        val signal: Float,
++        val variance: FloatArray,
++        val differenceVariance: FloatArray,
++    )
+ 
+     private data class Sample(val signal: Double, val variance: Double, val lag: Double)
+     private data class Fit(val read: Double, val shot: Double, val lag: Double) {
+@@ -51,38 +31,24 @@ internal data class MgcRawStackNoiseObservation(
+         private const val MIN_VARIANCE = 1.0 / (WHITE * WHITE)
+         private const val MIN_TILES = 12
+         private const val BIN_COUNT = 20
+-        private val logTwo = ln(2.0)
+-        private val spectrumCosines = DoubleArray(128) { i ->
+-            cos((i + 0.5) * 2.0 * PI / 128.0 - PI)
+-        }
+ 
+-        fun fit(tiles: Tiles): MgcRawStackNoiseObservation? {
++        fun fit(tiles: List<Tile>): MgcRawStackNoiseObservation? {
+             if (tiles.size < MIN_TILES) return null
+-            val binCounts = IntArray(BIN_COUNT)
+-            val tileBins = IntArray(tiles.size) { tile ->
++            val bins = List(BIN_COUNT) { ArrayList<Tile>() }
++            for (tile in tiles) {
+                 // Half-stop bins keep scene brightness separate from the low-noise quantile.
+-                val bin = (2.0 * (ln(tiles.signal(tile).toDouble()) / logTwo) + BIN_COUNT)
++                val bin = (2.0 * (ln(tile.signal.toDouble()) / ln(2.0)) + BIN_COUNT)
+                     .toInt().coerceIn(0, BIN_COUNT - 1)
+-                binCounts[bin]++
+-                bin
+-            }
+-            val bins = Array(BIN_COUNT) { IntArray(binCounts[it]) }
+-            val binOffsets = IntArray(BIN_COUNT)
+-            for (tile in tileBins.indices) {
+-                val bin = tileBins[tile]
+-                bins[bin][binOffsets[bin]++] = tile
++                bins[bin] += tile
+             }
+-            val supportedBins = bins.filter { it.size >= MIN_TILES }
+-                .ifEmpty { listOf(IntArray(tiles.size) { it }) }
++            val supportedBins = bins.filter { it.size >= MIN_TILES }.ifEmpty { listOf(tiles) }
+             // Index the frame-wide curve at the shadow-side quartile so bright surfaces
+             // cannot move a mixed-brightness frame into a weaker setting.
+-            val reference = tiles.shadowQuartile()
+-            val largestBinSize = supportedBins.maxOf { it.size }
+-            val varianceOrder = LongArray(largestBinSize)
+-            val localLag = DoubleArray(largestBinSize)
+-            val y = fitChannel(tiles, supportedBins, 0, varianceOrder, localLag)
+-            val cb = fitChannel(tiles, supportedBins, 1, varianceOrder, localLag)
+-            val cr = fitChannel(tiles, supportedBins, 2, varianceOrder, localLag)
++            val signals = tiles.map(Tile::signal).sorted()
++            val reference = signals[signals.size / 4].toDouble()
++            val y = fitChannel(supportedBins, 0)
++            val cb = fitChannel(supportedBins, 1)
++            val cr = fitChannel(supportedBins, 2)
+             val snr = reference / sqrt(max(MIN_VARIANCE, y.varianceAt(reference)))
+ 
+             // FinishRaw's threshold convention scales normalized read by 4 and shot by 2.
+@@ -110,38 +76,20 @@ internal data class MgcRawStackNoiseObservation(
+             return MgcRawStackNoiseObservation(snr.toFloat(), luma, chroma, tiles.size)
+         }
+ 
+-        private fun fitChannel(
+-            tiles: Tiles,
+-            bins: List<IntArray>,
+-            channel: Int,
+-            varianceOrder: LongArray,
+-            localLag: DoubleArray,
+-        ): Fit {
++        private fun fitChannel(bins: List<List<Tile>>, channel: Int): Fit {
+             val samples = bins.map { bin ->
+-                for (i in bin.indices) {
+-                    val tile = bin[i]
+-                    val bits = tiles.variance(tile, channel).toBits()
+-                    val orderedBits = bits xor ((bits shr 31) and Int.MAX_VALUE)
+-                    // Sort by Float order, then by the original tile order for equal variances.
+-                    varianceOrder[i] = (orderedBits.toLong() shl 32) or tile.toLong()
+-                }
+-                varianceOrder.sort(0, bin.size)
+-                val low = varianceOrder[bin.size * 3 / 10].toInt()
++                val ordered = bin.sortedBy { it.variance[channel] }
++                val low = ordered[ordered.size * 3 / 10]
+                 // The 30th percentile of 8×8 flat-tile variance falls below its expectation.
+-                val variance = max(MIN_VARIANCE, tiles.variance(low, channel) * 1.12)
+-                val lagStart = bin.size / 5
+-                val lagCount = bin.size * 2 / 5 - lagStart
+-                for (i in 0 until lagCount) {
+-                    val tile = varianceOrder[lagStart + i].toInt()
+-                    localLag[i] = 1.0 - tiles.differenceVariance(tile, channel) /
+-                        max(MIN_VARIANCE, tiles.variance(tile, channel).toDouble())
+-                }
+-                localLag.sort(0, lagCount)
+-                Sample(tiles.signal(low).toDouble(), variance, localLag[lagCount / 2].coerceIn(0.0, 0.85))
++                val variance = max(MIN_VARIANCE, low.variance[channel] * 1.12)
++                val localLag = ordered.subList(ordered.size / 5, ordered.size * 2 / 5)
++                    .map { tile ->
++                        1.0 - tile.differenceVariance[channel] /
++                            max(MIN_VARIANCE, tile.variance[channel].toDouble())
++                    }.sorted()
++                Sample(low.signal.toDouble(), variance, localLag[localLag.size / 2].coerceIn(0.0, 0.85))
+             }
+-            val lags = DoubleArray(samples.size) { samples[it].lag }
+-            lags.sort()
+-            val lag = lags[lags.size / 2]
++            val lag = samples.map(Sample::lag).sorted()[samples.size / 2]
+             if (samples.size == 1) return Fit(samples.single().variance, 0.0, lag)
+ 
+             // Coefficients are nonnegative. Relative-error weights keep bright tiles from
+@@ -184,12 +132,12 @@ internal data class MgcRawStackNoiseObservation(
+ 
+         /** Unit-mean separable spectrum shaped by the measured adjacent-difference energy. */
+         private fun spectrum(lag: Double): FloatArray {
+-            val result = FloatArray(spectrumCosines.size) { i ->
+-                ((1.0 - lag * lag) / (1.0 + lag * lag - 2.0 * lag * spectrumCosines[i])).toFloat()
++            val result = FloatArray(128) { i ->
++                val angle = (i + 0.5) * 2.0 * PI / 128.0 - PI
++                ((1.0 - lag * lag) / (1.0 + lag * lag - 2.0 * lag * cos(angle))).toFloat()
+             }
+             val mean = result.average().toFloat()
+-            for (i in result.indices) result[i] /= mean
+-            return result
++            return FloatArray(result.size) { result[it] / mean }
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+index 2acf55523aa697e5a22f6e214a3460b18fefc4f8..1421eec57dbb5df18c843ad8d3130e3d3ec191e3 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+@@ -831,14 +831,8 @@ class RawDemosaicProcessor {
+         lumaBands1291: FloatArray = FloatArray(5) { 1f },
+         chromaBands1291: FloatArray = FloatArray(5) { 1f },
+     ): MgcSpatialGpuDenoiseResult? = withContext(glDispatcher) {
+-        // A Photo channel with all five adjustable bands disabled must not enter
+-        // the denoiser, including its reconstruction and auxiliary filtering stages.
+-        require(!photo1291 || (lumaBands1291.size == 5 && chromaBands1291.size == 5 &&
+-            (lumaBands1291 + chromaBands1291).all { it.isFinite() && it in 0f..16f }))
+-        val requestedLumaStrength = if (photo1291 && lumaBands1291.all { it == 0f }) 0f
+-            else DenoiseStrength.clamp(lumaStrengthScale)
+-        val requestedChromaStrength = if (photo1291 && chromaBands1291.all { it == 0f }) 0f
+-            else DenoiseStrength.clamp(chromaStrengthScale)
++        val requestedLumaStrength = DenoiseStrength.clamp(lumaStrengthScale)
++        val requestedChromaStrength = DenoiseStrength.clamp(chromaStrengthScale)
+         val applyDefaultDenoise = mode != MgcSpatialGpuDenoiseMode.BYPASS_DEFAULT_DENOISE &&
+             (requestedLumaStrength > 0f || requestedChromaStrength > 0f)
+         val resolvedLumaStrength = if (applyDefaultDenoise) {
+@@ -1222,10 +1216,8 @@ class RawDemosaicProcessor {
+                 }) {
+                     "MGC $mode default denoise is missing output-frame SNR"
+                 }
+-                val timing = MgcDenoiseTiming(com.hinnka.mycamera.processor.experimentc.original129.processor.RawStackRuntimeDebug.mgcDefaultDenoiseTimingEnabled)
+-                timing.awaitGpu("noiseInputGpuBoundary", ::checkGlError)
+                 val observedStackNoise = runCatching {
+-                    checkNotNull(mgcDenoise1291).observeRawStackNoise(workingFloatTexture, width, height, defaultDenoiseMetadata, timing)
++                    checkNotNull(mgcDenoise1291).observeRawStackNoise(workingFloatTexture, width, height, defaultDenoiseMetadata)
+                 }.onFailure { error ->
+                     PLog.w(TAG, "MGC $mode could not measure merged noise", error)
+                 }.getOrNull()
+@@ -1245,7 +1237,6 @@ class RawDemosaicProcessor {
+                         observedStackNoise = observedStackNoise,
+                         lumaBands1291 = lumaBands1291,
+                         chromaBands1291 = chromaBands1291,
+-                        adjustablePhoto27008 = photo1291,
+                     ),
+                 ) { "MGC $mode GPU denoise config failed" }
+                 DngCaptureDiagnostics.put("denoise.measureMoire", denoiseConfig.measureMoireEnabled)
+@@ -1278,8 +1269,6 @@ class RawDemosaicProcessor {
+                 )
+                 workingFloatTexture = transientDenoiseTargetTexture
+                 nativeMs = (System.nanoTime() - denoiseStartNs) / 1_000_000L
+-                timing.awaitGpu("denoiseGpuBoundary", ::checkGlError)
+-                if (timing.enabled) PLog.i(TAG, "MGC default denoise diagnostic pass=$mode size=${width}x$height noiseModel=${if (observedStackNoise != null) "observed" else "metadata"} ${timing.logFields()}")
+             } else if (applyDefaultDenoise) {
+                 lateinit var defaultDenoiseMetadata: RawMetadata
+                 lateinit var defaultDenoisePass: MgcFullResolutionDenoise.Pass
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 3d2dcb1992c9fda8a80ba69cc47dc138d680cad9..f793028c4aa0891519845a221a8851fb8d9d0415 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -1464,11 +1464,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                         Integer iris26947Facing = iris26947Active.get(
+                                 CameraCharacteristics.LENS_FACING);
+                         if (iris26947Sensor != null && iris26947Facing != null) {
+-                            if (iris26947Route.opticalInverted) {
+-                                mTextureView.setOrientation(iris27008Orientation(iris26947Sensor, iris26947Route) + 90);
+-                            } else {
+-                                mTextureView.setOrientation(iris26947Sensor + 90);
+-                            }
++                            mTextureView.setOrientation(iris26947Sensor + 90);
+                             mTextureView.setMirror(iris26947Facing
+                                     == CameraCharacteristics.LENS_FACING_FRONT);
+                             mTextureView.confirmFrontRearPreviewResult(iris26945NewFrameNs);
+@@ -1623,7 +1619,6 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+         final String characteristicsId;
+         final String provenOwnerId;
+         final String mode;
+-        final boolean opticalInverted;
+ 
+         IrisCameraRoute(String requestedOwnerId, String openedDeviceId, String physicalOutputId,
+                         String characteristicsId, String provenOwnerId, String mode) {
+@@ -1633,7 +1628,6 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+             this.characteristicsId = characteristicsId;
+             this.provenOwnerId = provenOwnerId;
+             this.mode = mode;
+-            this.opticalInverted = com.particlesdevs.photoncamera.settings.Iris27008ExternalLensSettings.read(PhotonCamera.getApplicationContextStatic(), provenOwnerId);
+         }
+ 
+         @Override public String toString() {
+@@ -1645,17 +1639,6 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+ 
+     private volatile IrisCameraRoute mIrisOpeningRoute = null;
+     private volatile IrisCameraRoute mIrisActiveRoute = null;
+-
+-    private static int iris27008Orientation(int sensor, IrisCameraRoute route) {
+-        return com.particlesdevs.photoncamera.settings.Iris27008ExternalLensSettings.orient(sensor, route != null && route.opticalInverted);
+-    }
+-    public boolean iris27008PreviewOpticallyInverted() {
+-        IrisCameraRoute route = mIrisActiveRoute;
+-        return route != null && route.opticalInverted;
+-    }
+-    public int iris27008PreviewSensorOrientation() {
+-        return iris27008Orientation(mSensorOrientation, mIrisActiveRoute);
+-    }
+     /* IRIS_26548_CAMERA_SESSION_HEALTH_CONTRACT
+      * A configured Camera2 object is not sufficient evidence of a usable camera. Track actual
+      * session/result/preview/RAW flow so startup stalls become recoverable instead of a permanent
+@@ -7590,11 +7573,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+             matrix.postRotate(180, centerX, centerY);
+         }*/
+         //mTextureView.setTransform(matrix);
+-        if (mIrisOpeningRoute != null && mIrisOpeningRoute.opticalInverted) {
+-            mTextureView.setOrientation(iris27008Orientation(mSensorOrientation, mIrisOpeningRoute) + 90);
+-        } else {
+-            mTextureView.setOrientation(mSensorOrientation+90);
+-        }
++        mTextureView.setOrientation(mSensorOrientation+90);
+         updatePreviewMirror();
+     }
+ 
+@@ -8824,11 +8803,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                             + " previewSize=" + mPreviewSize + " bufferSize=" + mBufferSize
+                             + " previewSurfaceValid=" + (surface != null && surface.isValid()));
+                     mIrisSessionRoutes.put(cameraCaptureSession, irisSessionRoute);
+-                    final boolean iris27008WasInverted = iris27008PreviewOpticallyInverted();
+                     mIrisActiveRoute = irisSessionRoute;
+-                    if (mTextureView != null && (irisSessionRoute.opticalInverted || iris27008WasInverted)) {
+-                        mTextureView.setOrientation(iris27008PreviewSensorOrientation() + 90);
+-                    }
+                     Log.i(TAG, "IRIS_26527_SESSION_ROUTE_ACTIVE " + irisSessionRoute);
+                     try {
+                         // Auto focus should be continuous for camera preview.
+@@ -13476,7 +13451,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                     "Camera cannot supply exact normal RAW exposure");
+             return;
+         }
+-        Integer currentOrientation = ((PhotonCamera.getGravity().getCameraRotation(iris27008Orientation(mSensorOrientation, cActualRoute)) % 360) + 360) % 360;
++        Integer currentOrientation = ((PhotonCamera.getGravity().getCameraRotation(mSensorOrientation) % 360) + 360) % 360;
+         final Integer compensationSteps = night ? cProducingRequest.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION) :
+                 (getParamController()==null?0:getParamController().EV);
+         final android.util.Rational compensationStep = (night?cPhysicalCharacteristics:mCameraCharacteristics).get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+@@ -13681,7 +13656,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+             cDonorGeometry = com.hinnka.mycamera.processor.experimentc.Iris26977CPhysicalGeometry.freezePhotoZoom27003(
+                     cReader.getWidth(), cReader.getHeight(), cPhysicalCharacteristics, cPhysicalPreview, currentOrientation,
+                     photoRear27003 ? zoom27003.outputLocalZoom : 1f,
+-                    photoRear27003 ? zoom27003.residualSoftwareZoom : 1f, cActualRoute.opticalInverted);
++                    photoRear27003 ? zoom27003.residualSoftwareZoom : 1f);
+             cOutputGeometry = cDonorGeometry.getGeometry();
+             Log.i(TAG,"IRIS_26975_C_FROZEN_CROP " + cOutputGeometry.cropLeft + "," + cOutputGeometry.cropTop + ".." +
+                     cOutputGeometry.cropRight + "," + cOutputGeometry.cropBottom + " physical=" + physicalID +
+@@ -14962,7 +14937,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+         final Motion26505LongTicket iris26505LongTicket = iris26593Plan.longTicket;
+         final int frameCount = iris26593Plan.normalTargetFrames;
+         final int candidateCount = iris26593Plan.totalTargetFrames;
+-        cameraRotation = PhotonCamera.getGravity().getCameraRotation(iris27008PreviewSensorOrientation());
++        cameraRotation = PhotonCamera.getGravity().getCameraRotation(mSensorOrientation);
+         BurstShakiness = new ArrayList<>();
+         mExposures = new HashMap<>();
+ 
+@@ -16081,7 +16056,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+             }
+             if (iris26533CaptureMode != CameraMode.NIGHT) Camera2ApiAutoFix.applyEnergySaving();
+             else Log.i(TAG, "IRIS_26540_NIGHT_BYPASS photonApplyEnergySaving=true");
+-            cameraRotation = PhotonCamera.getGravity().getCameraRotation(iris27008PreviewSensorOrientation());
++            cameraRotation = PhotonCamera.getGravity().getCameraRotation(mSensorOrientation);
+ 
+             //captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+             //setCaptureAEMode(captureBuilder);
+@@ -16100,7 +16075,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+             Log.d(TAG, "CaptureBuilderStarted!");
+             //setAutoFlash(captureBuilder);
+             //int rotation = Interface.getGravity().getCameraRotation();//activity.getWindowManager().getDefaultDisplay().getRotation();
+-            captureBuilder.set(CaptureRequest.JPEG_ORIENTATION, PhotonCamera.getGravity().getCameraRotation(iris27008PreviewSensorOrientation()));
++            captureBuilder.set(CaptureRequest.JPEG_ORIENTATION, PhotonCamera.getGravity().getCameraRotation(mSensorOrientation));
+             VendorTagUtils.builderSessionApply(captureBuilder, true, useMaximumResolutionKey, physicalID);
+             if (iris26903NightB) {
+                 /* IRIS_26903_NIGHT_B_CAPTURE_ZOOM: Night A request remains untouched.
+@@ -16761,7 +16736,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+         mMediaRecorder.setAudioEncodingBitRate(profile.audioBitRate);
+         mMediaRecorder.setAudioSamplingRate(profile.audioSampleRate);
+         mMediaRecorder.setOnInfoListener(this);
+-        mMediaRecorder.setOrientationHint(PhotonCamera.getGravity().getCameraRotation(iris27008PreviewSensorOrientation()));
++        mMediaRecorder.setOrientationHint(PhotonCamera.getGravity().getCameraRotation(mSensorOrientation));
+         Date currentDate = new Date();
+         DateFormat dateFormat = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US);
+         String dateText = dateFormat.format(currentDate);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java b/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java
+index 6b72f5dc85f8fa5bed8a286bacdeb0382fbafa53..ed9a44c753338c61aa2e221c0973c2946e5874a0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java
+@@ -182,7 +182,7 @@ public class TouchFocus {
+ 
+         // Camera2 applies an additional center crop when the output stream aspect ratio differs
+         // from the active/crop region. Reproduce that visible field of view before mapping taps.
+-        int orientation = ((captureController.iris27008PreviewSensorOrientation() % 360) + 360) % 360;
++        int orientation = ((captureController.mSensorOrientation % 360) + 360) % 360;
+         boolean quarterTurn = orientation == 90 || orientation == 270;
+         float targetSensorAspect = quarterTurn
+                 ? (float) previewHeight / (float) previewWidth
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/Iris27008ExternalLensSettings.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/Iris27008ExternalLensSettings.java
+deleted file mode 100644
+index 95c43816d98abb4164b31a8f1f77e99a7d917feb..0000000000000000000000000000000000000000
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/Iris27008ExternalLensSettings.java
++++ /dev/null
+@@ -1,30 +0,0 @@
+-package com.particlesdevs.photoncamera.settings;
+-
+-import android.content.Context;
+-
+-/** Per selected lens; the capture session freezes this setting before accepting frames. */
+-public final class Iris27008ExternalLensSettings {
+-    public static final String KEY = "pref_iris_27008_external_lens";
+-    private static final String STORE = "iris27008_external_lens";
+-    private Iris27008ExternalLensSettings() {}
+-    private static String key(String lens) {
+-        if (lens == null) return "";
+-        String value = lens.trim();
+-        // Camera2 and Spektra use different separators for the same physical lens.
+-        int split = Math.max(value.lastIndexOf('-'), value.lastIndexOf('/'));
+-        return value.substring(split + 1);
+-    }
+-    private static boolean valid(String lens) { return !key(lens).isEmpty(); }
+-    public static boolean read(Context context, String lens) {
+-        return context != null && valid(lens) && context.getSharedPreferences(STORE, Context.MODE_PRIVATE).getBoolean(key(lens), false);
+-    }
+-    public static boolean write(Context context, String lens, boolean enabled) {
+-        if (context == null || !valid(lens)) return false;
+-        context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().putBoolean(key(lens), enabled).apply();
+-        return true;
+-    }
+-    /** Sensor samples and CFA remain in their native order. Only display/output coordinates change. */
+-    public static int orient(int sensorDegrees, boolean inverted) {
+-        return inverted ? Math.floorMod(sensorDegrees + 180, 360) : sensorDegrees;
+-    }
+-}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index f11e1ae5aa6d67a784ff75da20ac85bdbf2c8503..0f293a63656d65cee733e486ef2473808dd37b2a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -941,10 +941,6 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
+         float top = (((float) meteringRectangle.getX() / size.getWidth()) * (textureView.getHeight()));
+         float width = (((float) meteringRectangle.getHeight() / size.getHeight()) * (textureView.getWidth()));
+         float height = (((float) meteringRectangle.getWidth() / size.getWidth()) * (textureView.getHeight()));
+-        if (captureController.iris27008PreviewOpticallyInverted()) {
+-            return new RectF(left, textureView.getHeight() - top - height,
+-                    left + width, textureView.getHeight() - top);
+-        }
+         //left = textureView.getWidth() - left;
+         return new RectF(
+                 //meteringRectangle.getY()-left, //Left
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
+index 47cbca5811557ce44caf13734d4c0d4a90501f4f..f10119b0761d70ed73438db4195a0fcd9b2ca5c4 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
+@@ -325,11 +325,6 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
+                     && (cameraMode == CameraMode.MOTION || cameraMode == CameraMode.NIGHT)
+                     && !PreferenceKeys.isIrisSuperResOn()
+                     && Iris26856ABSettings.read(mContext, modeId, selected) == Iris26856ABSettings.Mode.BJZHOU_26972C;
+-            final com.particlesdevs.photoncamera.ui.settings.custompreferences.Iris27008ExternalLensPreference externalLens = findPreference("pref_iris_27008_external_lens");
+-            if (externalLens != null) {
+-                externalLens.refreshForSelectedLens();
+-                externalLens.setEnabled(haveSelected);
+-            }
+             final com.particlesdevs.photoncamera.ui.settings.custompreferences.Iris26995SuperResDenoisePreference lkrDenoise = findPreference("pref_iris_26995_lkr_denoise");
+             if(lkrDenoise!=null){
+                 lkrDenoise.refreshForSelectedLens();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/custompreferences/Iris27008ExternalLensPreference.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/custompreferences/Iris27008ExternalLensPreference.java
+deleted file mode 100644
+index 34ce48b35a03753e3c11cc26daba758205ae7788..0000000000000000000000000000000000000000
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/custompreferences/Iris27008ExternalLensPreference.java
++++ /dev/null
+@@ -1,13 +0,0 @@
+-package com.particlesdevs.photoncamera.ui.settings.custompreferences;
+-import android.content.Context;
+-import android.util.AttributeSet;
+-import com.particlesdevs.photoncamera.settings.PreferenceKeys;
+-import com.particlesdevs.photoncamera.settings.Iris27008ExternalLensSettings;
+-/** Inherits the exact horizon switch layout, tints and appearance. */
+-public final class Iris27008ExternalLensPreference extends ManagedSwitchPreference {
+-    private boolean rebinding;
+-    public Iris27008ExternalLensPreference(Context context,AttributeSet attrs){super(context,attrs);}
+-    @Override public boolean getPersistedBoolean(boolean fallback){return Iris27008ExternalLensSettings.read(getContext(),PreferenceKeys.getCameraID());}
+-    @Override public boolean persistBoolean(boolean value){return rebinding || Iris27008ExternalLensSettings.write(getContext(),PreferenceKeys.getCameraID(),value);}
+-    public void refreshForSelectedLens(){rebinding=true;try{setChecked(getPersistedBoolean(false));}finally{rebinding=false;}}
+-}
+diff --git a/app/src/main/java/com/unspektrawesome/preview/RawVulkanPreviewController.kt b/app/src/main/java/com/unspektrawesome/preview/RawVulkanPreviewController.kt
+index 765a200915e1d546787d7ee3d1945757b28b48ed..58ba8ca101ae6a098af757ed8ba718b1565bde49 100644
+--- a/app/src/main/java/com/unspektrawesome/preview/RawVulkanPreviewController.kt
++++ b/app/src/main/java/com/unspektrawesome/preview/RawVulkanPreviewController.kt
+@@ -92,7 +92,6 @@ class RawVulkanPreviewController(
+         fun onCaptureFailed(revisionId: Long?, message: String)
+     }
+ 
+-    private val externalLensContext = context.applicationContext
+     private val lock = Any()
+     private val cameraManager = context.applicationContext
+         .getSystemService(CameraManager::class.java)
+@@ -249,7 +248,7 @@ class RawVulkanPreviewController(
+             /* IRIS_26702_SPEKTRA_ACTIVE_MOTION_ORIENTATION_PARITY
+              * Saved stills must use physical device orientation, exactly like Motion. CameraActivity
+              * is portrait-locked, so the window/display rotation is not a saved-photo authority. */
+-            val sensorOrientation = com.particlesdevs.photoncamera.settings.Iris27008ExternalLensSettings.orient(owner.camera.sensorMetadata.orientationDegrees, owner.key.opticalInverted)
++            val sensorOrientation = owner.camera.sensorMetadata.orientationDegrees
+             val motionCameraRotation = PhotonCamera.getGravity().getCameraRotation(sensorOrientation)
+             val transform = CaptureTransform(
+                 orientationDegrees = motionCameraRotation,
+@@ -777,8 +776,7 @@ class RawVulkanPreviewController(
+             )
+             return
+         }
+-        val key = ConfigurationKey(camera.route.routeId, plan,
+-            com.particlesdevs.photoncamera.settings.Iris27008ExternalLensSettings.read(externalLensContext, camera.route.routeId))
++        val key = ConfigurationKey(camera.route.routeId, plan)
+         if (blockedConfiguration == key) return
+         val current = active
+         if (current != null) {
+@@ -932,7 +930,7 @@ class RawVulkanPreviewController(
+                 owner.camera.sensorMetadata,
+                 frame.output,
+                 CaptureGeometry.transform(
+-                    com.particlesdevs.photoncamera.settings.Iris27008ExternalLensSettings.orient(owner.camera.sensorMetadata.orientationDegrees, owner.key.opticalInverted),
++                    owner.camera.sensorMetadata.orientationDegrees,
+                     displayRotationDegrees(),
+                     owner.camera.facing,
+                 ),
+@@ -1274,15 +1272,13 @@ class RawVulkanPreviewController(
+         val processingWidth: Int,
+         val processingHeight: Int,
+         val framesPerSecond: Int,
+-        val opticalInverted: Boolean,
+     ) {
+-        constructor(routeId: String, plan: RawPreviewPolicy.Plan, opticalInverted: Boolean) : this(
++        constructor(routeId: String, plan: RawPreviewPolicy.Plan) : this(
+             routeId,
+             plan.acquisitionOutput,
+             plan.processingSize.width,
+             plan.processingSize.height,
+             plan.framesPerSecond,
+-            opticalInverted,
+         )
+     }
+ 
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+index 2864f1fe8693b090850aba003826e6538bd7e01c..2fb0dabb93d9505e819cb419f9e3335d38cec553 100644
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -60,7 +60,6 @@
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.UniversalSeekBarPreference ns0:key="@string/pref_compressor_seekbar_key" ns0:layout="@layout/preference_seekbar" ns0:title="@string/compressor" ns0:summary="" ns0:defaultValue="@string/pref_compressor_seekbar_default" ns1:maxValue="8.0" ns1:minValue="-1.0" ns1:isFloat="true" ns1:stepPerUnit="10" ns0:icon="@drawable/ic_compressor" />
+         <ListPreference ns0:layout="@layout/preference_with_margin" ns0:key="@string/pref_peak_method_key" ns1:useSimpleSummaryProvider="true" ns0:title="@string/focus_peaking" ns0:icon="@drawable/ic_saturation" ns0:entries="@array/focuspeakset_entries" ns0:entryValues="@array/focuspeakset_entryValues" ns0:defaultValue="@string/pref_focus_peak_default" />
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference ns0:layout="@layout/preference_with_margin" ns0:key="@string/pref_horizon" ns0:title="@string/show_horizon_on_preview" ns0:summary="" ns0:defaultValue="false" ns0:icon="@drawable/ic_tune_black_24dp" />
+-        <com.particlesdevs.photoncamera.ui.settings.custompreferences.Iris27008ExternalLensPreference ns0:layout="@layout/preference_with_margin" ns0:key="pref_iris_27008_external_lens" ns0:title="External Lens Support" ns0:summary="" ns0:defaultValue="false" ns0:icon="@drawable/ic_tune_black_24dp" />
+         <ListPreference ns0:layout="@layout/preference_with_margin" ns0:key="@string/pref_preview_format_key" ns1:useSimpleSummaryProvider="true" ns0:title="@string/preview_format" ns0:icon="@drawable/ic_saturation" ns0:entries="@array/preview_format_entries" ns0:entryValues="@array/preview_format_entryValues" ns0:defaultValue="@string/pref_preview_format_default" />
+     </PreferenceCategory>
+     <PreferenceCategory ns0:layout="@layout/preference_category_layout" ns0:key="@string/pref_theme_category_key" ns0:title="@string/theme">
+diff --git a/app/version.properties b/app/version.properties
+index 511d708991b9efff6aa8b1b579ca473c47c2f753..3314323a01707dd000dbb093a062ceebaa2cb806 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727008
+-VERSION_BUILD=27008
++VERSION_NAME=0.9727007
++VERSION_BUILD=27007

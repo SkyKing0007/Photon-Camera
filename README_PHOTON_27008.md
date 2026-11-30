@@ -1,0 +1,9 @@
+# Photon 27008 — guarded partial-scope trial (not build-proven)
+
+Upload the contents of STAGE_1_UPLOAD_FIRST to the repository root using vscode.dev; then upload the contents of STAGE_2_UPLOAD_SECOND, then STAGE_3_TRIGGER_LAST. Do not upload the stage directory names. Use experimental-clean-photon-rebuild only; do not alter dev. One APK will be published by Actions only on success.
+
+Actual successful authority: 27007 V3, Actions run 46326030007, artifact 15337181865, commit 28fd9623ffa06a655d01c04565202c359dece1dd. Exact SHA receipts in 27008_AUTHORITY_AND_SCOPE.json. The guarded workflow inherits the complete successful workflow and all historical compiler/receipt/negative gates. New private C OFF JPEG native target only; no Gradle/vendor source changes. New host tests include actual software GLES and real native host export tests. Physical Android compilation and device IQ remain unproven.
+
+Included: 12 MGC controls, independent zero band bypass, default baked chroma preserved, photo-only removal of redundant fixed 0.50 pass, donor optimized measured noise fit/readback and scratch reuse, isolated direct JPEG/R FD export with legacy EXIF owner and fallback, per-lens External Lens Support toggle and frozen orientation handling.
+
+Not included: native Quad Bayer burst reconstruction (prerequisite capture/packing/gather contract absent); HDRNet GPU (pinned native numerical equivalence and isolation from new exposure/RAW preview not verified); deferred DNG materialization (incompatible ownership/lifetime contract); Xiaomi 17 Ultra high-res RAW/continuous optical zoom (new vendor session/optical metadata ownership not proven). These paths remain unchanged. Do not describe this as complete requested upstream parity. User device test required for orientation, denoise appearance, timing, metadata, capture and gainmap rendering.
