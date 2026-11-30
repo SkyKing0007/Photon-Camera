@@ -76,4 +76,13 @@ public static void glTexSubImage2D(int t,int l,int x,int y,int w,int h,int fmt,i
 public static native String init();
 public static native int link(String vertex,String fragment,String label);
 public static native void finish();
+// Early native smoke check uses exactly the same JNI EGL initializer as the graph.
+public static void main(String[] args) {
+    System.out.println("27008 EGL smoke renderer: " + init());
+    int p=link("#version 300 es\nvoid main(){gl_Position=vec4(0.,0.,0.,1.);}",
+        "#version 300 es\nprecision highp float;out vec4 color;void main(){color=vec4(1.);}","27008 EGL preflight");
+    if(p==0 || glGetError()!=GL_NO_ERROR) throw new IllegalStateException("GLES shader smoke failed");
+    glDeleteProgram(p);
+    System.out.println("PASS actual headless ES3 context and shader compile/link");
+}
 }

@@ -1,8 +1,33 @@
 #!/usr/bin/env python3
 from pathlib import Path
-import os,subprocess,tempfile,shutil
+import os,subprocess,tempfile,shutil,sys
 R=Path(__file__).resolve().parent;F=R/'host27008';src=R/'app/src/main';k=src/'java/com/hinnka/mycamera/processor/experimentc/original129';cpp=src/'cpp';jhome=Path(shutil.which('javac')).resolve().parents[1];khome=Path(shutil.which('kotlinc')).resolve().parents[1]
 def run(*cmd,cwd=R,env=None):subprocess.run([str(x) for x in cmd],cwd=cwd,env=env,check=True)
+# Pin the actual software driver for every test process, independently of display/GPU setup.
+def software_env():
+ env=dict(os.environ,LP_NUM_THREADS='4',LIBGL_ALWAYS_SOFTWARE='1',EGL_PLATFORM='surfaceless',GALLIUM_DRIVER='llvmpipe',MESA_LOADER_DRIVER_OVERRIDE='swrast')
+ for name in ('DISPLAY','WAYLAND_DISPLAY','DRI_PRIME','MESA_GL_VERSION_OVERRIDE','MESA_GLES_VERSION_OVERRIDE','__EGL_VENDOR_LIBRARY_FILENAMES','__EGL_VENDOR_LIBRARY_DIRS','LIBGL_DRIVERS_PATH'):
+  env.pop(name,None)
+ return env
+
+def compile_bridge(g):
+ run('javac','--release','17','-d',g,g/'GLES30.java')
+ run('gcc','-shared','-fPIC','-O2','-I'+str(jhome/'include'),'-I'+str(jhome/'include/linux'),g/'gleshost.c','-ldl','-o',g/'libgleshost.so')
+
+def smoke(g,env):
+ cmd=['java','-Djava.library.path='+str(g),'-cp',str(g),'android.opengl.GLES30']
+ # Reproduce a missing EGL vendor (a deterministic negative, not proof of the exact remote cause).
+ bad=dict(env,__EGL_VENDOR_LIBRARY_FILENAMES=str(g/'missing-vendor.json'))
+ rejected=subprocess.run(cmd,cwd=R,env=bad,capture_output=True,text=True)
+ assert rejected.returncode!=0 and '27008 host EGL' in rejected.stderr and 'failed (EGL error' in rejected.stderr,(rejected.returncode,rejected.stdout,rejected.stderr)
+ print('PASS unavailable EGL vendor fails closed with diagnostic',flush=True)
+ run(*cmd,env=env)
+
+if sys.argv[1:]==['--egl-preflight']:
+ with tempfile.TemporaryDirectory(prefix='27008-egl-') as td:
+  g=Path(td)/'gles';shutil.copytree(F/'gles',g);compile_bridge(g);smoke(g,software_env())
+ sys.exit(0)
+assert not sys.argv[1:],sys.argv[1:]
 with tempfile.TemporaryDirectory(prefix='27008-physical-') as td:
  t=Path(td);g=t/'gles';shutil.copytree(F/'gles',g)
  # Reproduce the exact 27008 V1 compiler failure using the pinned Java API contract.
@@ -10,14 +35,13 @@ with tempfile.TemporaryDirectory(prefix='27008-physical-') as td:
  rejected=subprocess.run(['kotlinc','-Xjdk-release=17',str(bad),'-d',str(t/'bad.jar')],cwd=R,capture_output=True,text=True)
  assert rejected.returncode!=0 and 'float16ToFloat' in rejected.stderr and 'unresolved reference' in rejected.stderr,rejected.stderr
  print('PASS reproduced 27008 V1 JDK 17 unresolved float16ToFloat failure',flush=True)
- run('javac','--release','17','-d',g,g/'GLES30.java')
- run('gcc','-shared','-fPIC','-O2','-I'+str(jhome/'include'),'-I'+str(jhome/'include/linux'),g/'gleshost.c','-ldl','-o',g/'libgleshost.so')
+ compile_bridge(g);smoke(g,software_env())
  files='CalibratedRawNoiseProfile DenoiseStrength GlesGraphicsShader PhotonCoreImagingTuning PhotonSharpenTuning RawNoiseModel RawNoiseProfileSelection'.split();raw='GlesMgcBitmapStrengthMapShader GlesMgcChromaDenoiseShaders GlesMgcDenoise MgcDenoiseTiming GlesMgcLumaDenoiseShaders GlesMgcMeasureMoireShaders GlesMgcRawNoiseTiles Iris26998MgcGpuDenoiseConfig MgcChromaNoiseModel MgcFinishResolution MgcGlesSurfaces MgcLumaNoiseModel MgcRawMaxDenoiseTuning MgcRawStackNoiseObservation MgcSpatialStrengthMap'.split()
  # Exact original predecessor fitting code with only class name changed for independent comparison.
  old=(R/'.photon_27008_work/authority_27007/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcRawStackNoiseObservation.kt')
  if old.is_file():assert old.read_text().replace('MgcRawStackNoiseObservation','OriginalNoiseFit')==(g/'OriginalNoiseFit.kt').read_text()
  run('kotlinc','-Xjdk-release=17','-classpath',g,*[k/'processor'/f'{x}.kt' for x in files],*[k/'raw'/f'{x}.kt' for x in raw],*sorted(g.glob('*.kt')),'-include-runtime','-d',g/'graph.jar')
- env=dict(os.environ,LP_NUM_THREADS='4',LIBGL_ALWAYS_SOFTWARE='1')
+ env=software_env()
  prefix=['java','-Djava.library.path='+str(g),'-cp',str(g/'graph.jar')+':'+str(g)]
  run(*prefix,'android.util.HalfKt',env=env)
  run(*prefix,'com.hinnka.mycamera.processor.experimentc.original129.raw.TestFitKt',env=env)
