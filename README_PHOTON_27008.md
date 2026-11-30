@@ -1,4 +1,4 @@
-# Photon 27008 — guarded partial-scope trial (not build-proven)
+# Photon 27008 — V2 guarded partial-scope trial (not build-proven)
 
 Upload the contents of STAGE_1_UPLOAD_FIRST to the repository root using vscode.dev; then upload the contents of STAGE_2_UPLOAD_SECOND, then STAGE_3_TRIGGER_LAST. Do not upload the stage directory names. Use experimental-clean-photon-rebuild only; do not alter dev. One APK will be published by Actions only on success.
 
@@ -7,3 +7,5 @@ Actual successful authority: 27007 V3, Actions run 46326030007, artifact 1533718
 Included: 12 MGC controls, independent zero band bypass, default baked chroma preserved, photo-only removal of redundant fixed 0.50 pass, donor optimized measured noise fit/readback and scratch reuse, isolated direct JPEG/R FD export with legacy EXIF owner and fallback, per-lens External Lens Support toggle and frozen orientation handling.
 
 Not included: native Quad Bayer burst reconstruction (prerequisite capture/packing/gather contract absent); HDRNet GPU (pinned native numerical equivalence and isolation from new exposure/RAW preview not verified); deferred DNG materialization (incompatible ownership/lifetime contract); Xiaomi 17 Ultra high-res RAW/continuous optical zoom (new vendor session/optical metadata ownership not proven). These paths remain unchanged. Do not describe this as complete requested upstream parity. User device test required for orientation, denoise appearance, timing, metadata, capture and gainmap rendering.
+
+V2 fixes only the host-test Java API incompatibility seen in Actions run 46454577106, job 141973920503, failed commit 501dfe1cfb2ed0fe10fa0245aef9b01f062fda84. The workflow, builder, full runtime payload and manifests remain identical to V1. The host-only Half converter uses JDK 17 APIs, with all 65,536 encodings tested and the exact V1 unresolved-reference failure retained as a negative test. Host tests were rerun in individual stages on JDK 21 with compiler API restricted to JDK 17 for Java/Kotlin functional fixtures; actual JDK 17 execution remains an Actions gate. Upload all three stages in order; the changed trigger content initiates V2.
