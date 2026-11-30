@@ -208,7 +208,8 @@ def regress():
  subprocess.run([sys.executable,'-S','test_27005_host.py'],cwd=R,check=True)
  subprocess.run([sys.executable,'-S','test_27007_exposure_host.py'],cwd=R,check=True)
  subprocess.run([sys.executable,'-S','test_27007_host.py'],cwd=R,check=True)
- subprocess.run([sys.executable,'-S','test_27008_host.py'],cwd=R,check=True)
+ # The new 27008 software-GLES, native export and PSI tests are local-only.
+ # Retain all successful 27007 runner regressions and real Android compiler gates.
  subprocess.run([sys.executable,'-S','compile_27008_probe.py','--audit'],cwd=R,check=True)
  subprocess.run([sys.executable,'-S','verify_27008_v6_current_glsl.py','--audit'],cwd=R,check=True)
  subprocess.run([sys.executable,'-S','verify_27008_native_glsl.py','--audit'],cwd=R,check=True)

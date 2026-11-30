@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
-import os,subprocess,tempfile,shutil,sys
+import os,subprocess,tempfile,shutil,sys,hashlib,zipfile
 R=Path(__file__).resolve().parent;F=R/'host27008';src=R/'app/src/main';k=src/'java/com/hinnka/mycamera/processor/experimentc/original129';cpp=src/'cpp';jhome=Path(shutil.which('javac')).resolve().parents[1];khome=Path(shutil.which('kotlinc')).resolve().parents[1]
 def run(*cmd,cwd=R,env=None):subprocess.run([str(x) for x in cmd],cwd=cwd,env=env,check=True)
 # Pin the actual software driver for every test process, independently of display/GPU setup.
@@ -23,27 +23,54 @@ def smoke(g,env):
  print('PASS unavailable EGL vendor fails closed with diagnostic',flush=True)
  run(*cmd,env=env)
 
-# Kotlin 2.4.21 (the actual Ubuntu 24.04 Actions image) marks the parser
-# environment and configuration constructor as opt-in APIs. Keep the real PSI
-# parser, explicitly opt into these two APIs only, and reject malformed Kotlin.
+# The auxiliary PSI syntax checker uses a private Kotlin API. Isolate it on
+# the exact tested distribution, never the rolling Actions compiler. The real
+# host graph and Android compiler continue to use their original toolchains.
+PARSER_SHA='1fc50d805f9809e92de43e91f089cc8618567c1a350faebdabf8a40c5048bee8'
+PARSER_URL='https://github.com/JetBrains/kotlin/releases/download/v1.9.0/kotlin-compiler-1.9.0.zip'
+def parser_archive():
+ supplied=os.environ.get('PHOTON_27008_PARSER_ARCHIVE')
+ if supplied:
+  archive=Path(supplied).resolve()
+ else:
+  cache=Path(os.environ.get('RUNNER_TEMP',tempfile.gettempdir()))/'photon-27008-parser'
+  cache.mkdir(parents=True,exist_ok=True);archive=cache/'kotlin-compiler-1.9.0.zip'
+  if not archive.exists():
+   partial=archive.with_suffix('.partial')
+   try:
+    run('curl','--fail','--location','--retry','3','--connect-timeout','30','--max-time','300','--output',partial,PARSER_URL)
+    assert hashlib.sha256(partial.read_bytes()).hexdigest()==PARSER_SHA,'downloaded parser distribution SHA mismatch'
+    partial.replace(archive)
+   finally:partial.unlink(missing_ok=True)
+ assert archive.is_file() and hashlib.sha256(archive.read_bytes()).hexdigest()==PARSER_SHA,'pinned parser distribution SHA mismatch'
+ return archive
+
 def kotlin_parser(t,paths):
- compiler=khome/'lib/kotlin-compiler.jar'
- assert compiler.is_file(),compiler
- jar=t/'parse.jar'
- run('kotlinc','-version')
- run('kotlinc','-Xjdk-release=17','-opt-in=org.jetbrains.kotlin.CoreEnvironmentDeprecation','-opt-in=org.jetbrains.kotlin.config.CompilerConfiguration.Internals','-classpath',compiler,R/'Parse27008Kotlin.kt','-d',jar)
- cmd=['java','-cp',str(jar)+':'+str(khome/'lib/*'),'Parse27008KotlinKt']
+ archive=parser_archive();home=t/'pinned-parser';home.mkdir()
+ with zipfile.ZipFile(archive) as z:z.extractall(home)
+ khome=home/'kotlinc';compiler=khome/'lib/kotlin-compiler.jar';assert compiler.is_file(),compiler
+ jar=t/'parse.jar';env=dict(os.environ,JAVA_HOME=str(jhome))
+ for name in ('KOTLIN_HOME','KOTLIN_RUNNER','KOTLIN_COMPILER','KOTLIN_TOOL','JAVA_OPTS','KOTLIN_OPTS','CLASSPATH','JDK_JAVA_OPTIONS','JAVA_TOOL_OPTIONS','_JAVA_OPTIONS'):
+  env.pop(name,None)
+ kotlin=['bash',str(khome/'bin/kotlinc')]
+ version=subprocess.check_output([*kotlin,'-version'],stderr=subprocess.STDOUT,env=env,text=True)
+ assert 'kotlinc-jvm 1.9.0 ' in version,version
+ print('PASS SHA-pinned isolated syntax parser '+version.strip(),flush=True)
+ run(*kotlin,'-Xjdk-release=17','-classpath',compiler,R/'Parse27008Kotlin.kt','-d',jar,env=env)
+ cmd=[str(jhome/'bin/java'),'-cp',str(jar)+':'+str(khome/'lib/*'),'Parse27008KotlinKt']
  good=t/'ValidKotlin27008.kt';good.write_text('fun valid27008() = 27008\n')
  bad=t/'InvalidKotlin27008.kt';bad.write_text('fun invalid27008( {\n')
- run(*cmd,good)
- rejected=subprocess.run([*cmd,str(bad)],cwd=R,capture_output=True,text=True)
+ run(*cmd,good,env=env)
+ rejected=subprocess.run([*cmd,str(bad)],cwd=R,env=env,capture_output=True,text=True)
  assert rejected.returncode!=0 and str(bad) in rejected.stderr and 'IllegalStateException' in rejected.stderr,(rejected.returncode,rejected.stdout,rejected.stderr)
  print('PASS actual Kotlin PSI parser accepts valid and rejects invalid syntax',flush=True)
- if paths:run(*cmd,*paths)
+ if paths:run(*cmd,*paths,env=env)
 
 if sys.argv[1:]==['--egl-preflight']:
  with tempfile.TemporaryDirectory(prefix='27008-egl-') as td:
-  g=Path(td)/'gles';shutil.copytree(F/'gles',g);compile_bridge(g);smoke(g,software_env());kotlin_parser(Path(td),[])
+  g=Path(td)/'gles';shutil.copytree(F/'gles',g);compile_bridge(g);smoke(g,software_env());run('kotlinc','-version')
+  changed=(R/'27008_CHANGED_RUNTIME_ALLOWLIST.txt').read_text().splitlines()
+  kotlin_parser(Path(td),[R/'handoff_payload_27008'/p for p in changed if p.endswith('.kt')])
  sys.exit(0)
 assert not sys.argv[1:],sys.argv[1:]
 with tempfile.TemporaryDirectory(prefix='27008-physical-') as td:
