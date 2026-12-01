@@ -1,0 +1,833 @@
+package com.hinnka.mycamera.processor.experimentc.original129.hdr
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorSpace
+import android.graphics.Gainmap
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES30
+import android.opengl.GLUtils
+import android.os.Build
+import androidx.annotation.RequiresApi
+import com.hinnka.mycamera.processor.experimentc.Iris26978CFinalOutput
+import com.hinnka.mycamera.processor.experimentc.original129.utils.LargeDirectBuffer
+import com.hinnka.mycamera.processor.experimentc.original129.utils.PLog
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.nio.ShortBuffer
+import java.util.concurrent.Executors
+import kotlin.system.measureTimeMillis
+
+class GpuReferenceGainmapProducer : GainmapProducer {
+    private val dispatcher = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "GpuReferenceGainmapProducer-GL").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var rawLumaResidualProgram = 0
+    private var photoTone27003Program = 0
+    private var vertexBuffer: FloatBuffer? = null
+    private var texCoordBuffer: FloatBuffer? = null
+    private var indexBuffer: ShortBuffer? = null
+    private var isInitialized = false
+
+    /** Photo-only FP16 encoded input; continuous tone, color and gamut before the sole SDR
+     * byte conversion. Retain the original high-precision bitmap for HDR headroom rebasing.
+     * The LUT entries are floating point and interpolated; no CPU pixel loop or extra blur.
+     */
+    internal suspend fun recalibratePhoto27003(source: Bitmap, legacyTone: FloatArray, saturation27005: Float, naturalStrength27012: Float): Bitmap = withContext(dispatcher) {
+        require(Iris26978CFinalOutput.isHighPrecisionEncodedSdr27011(source) &&
+            legacyTone.size == 256 && legacyTone.all { it.isFinite() && it in 0f..1f })
+        require(saturation27005.isFinite() && saturation27005 in 0f..2f)
+        require(naturalStrength27012.isFinite() && naturalStrength27012 in 0f..1f)
+        check(ensureInitialized()) { "27003 tone EGL initialization failed" }
+        if (photoTone27003Program == 0) {
+            val vs = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER)
+            try { photoTone27003Program = linkProgram(vs, PHOTO_TONE_27003_FRAGMENT_SHADER, "photoTone27003") }
+            finally { if (vs != 0) GLES30.glDeleteShader(vs) }
+        }
+        check(photoTone27003Program != 0) { "27003 tone program unavailable" }
+        val width = source.width
+        val height = source.height
+        var inputTexture = 0
+        var target: RenderTarget? = null
+        var output: Bitmap? = null
+        try {
+            inputTexture = uploadBitmapTexture(source)
+            val destination = createRenderTarget(width, height)
+            target = destination
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, destination.framebufferId)
+            check(GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE)
+            GLES30.glViewport(0, 0, width, height)
+            GLES30.glUseProgram(photoTone27003Program)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inputTexture)
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(photoTone27003Program, "uPhoto"), 0)
+            GLES30.glUniform4fv(GLES30.glGetUniformLocation(photoTone27003Program, "uLegacyTone[0]"), 64, legacyTone, 0)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(photoTone27003Program, "uSaturation27005"), saturation27005)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(photoTone27003Program, "uNaturalStrength27012"), naturalStrength27012)
+            // Only the final RGBA8 render quantizes. Do not introduce random chroma dither.
+            val dither = GLES30.glIsEnabled(GLES30.GL_DITHER)
+            GLES30.glDisable(GLES30.GL_DITHER)
+            try { drawQuad(photoTone27003Program); checkGlError("27003 tone draw") }
+            finally { if (dither) GLES30.glEnable(GLES30.GL_DITHER) }
+            val rgba = LargeDirectBuffer.allocate(width.toLong()*height.toLong()*4L, "27003 GPU SDR tone readback")
+                ?: error("27003 GPU SDR readback allocation failed")
+            try {
+                GLES30.glReadPixels(0,0,width,height,GLES30.GL_RGBA,GLES30.GL_UNSIGNED_BYTE,rgba)
+                checkGlError("27003 tone readback")
+                rgba.position(0)
+                val result = Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888,false,ColorSpace.get(ColorSpace.Named.SRGB))
+                output = result
+                result.copyPixelsFromBuffer(rgba)
+                output = null
+                result
+            } finally { LargeDirectBuffer.free(rgba) }
+        } finally {
+            output?.recycle()
+            target?.release()
+            if (inputTexture != 0) GLES30.glDeleteTextures(1,intArrayOf(inputTexture),0)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER,0)
+        }
+    }
+
+    override suspend fun build(source: GainmapSourceSet, strength: Float): GainmapResult? = withContext(dispatcher) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return@withContext null
+        if (source.sourceKind != SourceKind.RAW) return@withContext null
+        val config = RAW_CONFIG
+        val hdrBuffer = source.hdrReference ?: return@withContext null
+        val hdrReference = hdrBuffer.bitmap
+        val sdrBase = source.sdrBase
+        if (sdrBase.width <= 0 || sdrBase.height <= 0) {
+            return@withContext null
+        }
+        if (hdrReference.width <= 0 || hdrReference.height <= 0) {
+            return@withContext null
+        }
+        if (hdrBuffer.encoding != HdrBufferEncoding.LINEAR_SRGB) {
+            PLog.e(
+                TAG,
+                "Rejecting RAW gainmap input: expected=${HdrBufferEncoding.LINEAR_SRGB}, actual=${hdrBuffer.encoding}"
+            )
+            return@withContext null
+        }
+        val lutLuminanceGainMap = source.lutLuminanceGainMap
+        val expectedColorSpace = ColorSpace.get(ColorSpace.Named.LINEAR_EXTENDED_SRGB)
+        val hdrColorSpace = hdrReference.colorSpace
+        if (hdrReference.config != Bitmap.Config.RGBA_F16 || hdrColorSpace?.id != expectedColorSpace.id) {
+            PLog.e(
+                TAG,
+                "Rejecting RAW HDR reference bitmap: config=${hdrReference.config}, colorSpace=$hdrColorSpace"
+            )
+            return@withContext null
+        }
+        if (sdrBase.colorSpace?.isSrgb != true) {
+            PLog.e(TAG, "Rejecting RAW SDR base outside sRGB: colorSpace=${sdrBase.colorSpace}")
+            return@withContext null
+        }
+        if (lutLuminanceGainMap?.encoding != LuminanceGainMapEncoding.LINEAR_RATIO ||
+            lutLuminanceGainMap.bitmap.config != Bitmap.Config.RGBA_F16 ||
+            lutLuminanceGainMap.bitmap.colorSpace?.id != expectedColorSpace.id
+        ) {
+            PLog.e(
+                TAG,
+                "Rejecting RAW LUT luminance sidecar: " +
+                    "encoding=${lutLuminanceGainMap?.encoding}, " +
+                    "config=${lutLuminanceGainMap?.bitmap?.config}, " +
+                    "colorSpace=${lutLuminanceGainMap?.bitmap?.colorSpace}"
+            )
+            return@withContext null
+        }
+        if (!ensureInitialized()) return@withContext null
+
+        var result: GainmapResult? = null
+        val elapsed = measureTimeMillis {
+            result = runCatching {
+                renderRawLumaResidualGainmap(source, sdrBase, hdrReference, config, strength)
+            }.onFailure {
+                PLog.e(TAG, "GPU gainmap failed for ${source.sourceKind}", it)
+            }.getOrNull()
+        }
+        PLog.d(TAG, "GPU gainmap build took ${elapsed}ms, source=${source.sourceKind}, lutTransfer=full_reference, gainPolicy=C26992_highlight_only, success=${result != null}")
+        result
+    }
+
+    /**
+     * Computes the new linear-light RAW residual while keeping the LUT-rendered SDR RGB as the
+     * playback color base. A single luminance gain is therefore encoded for all three channels.
+     */
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun renderRawLumaResidualGainmap(
+        source: GainmapSourceSet,
+        sdrBase: Bitmap,
+        hdrReference: Bitmap,
+        config: Config,
+        strength: Float,
+    ): GainmapResult? {
+        val width = downsampleDimension(sdrBase.width, config.downsample)
+        val height = downsampleDimension(sdrBase.height, config.downsample)
+        // This metadata describes when the encoded content gain has been fully applied. It is
+        // not the current panel's capability; Android supplies that capability at playback.
+        val fullHdrRatio = config.maxGainRatio
+
+        val lutLuminanceGainMap = source.lutLuminanceGainMap?.bitmap ?: return null
+        if (hdrReference.width != sdrBase.width || hdrReference.height != sdrBase.height ||
+            lutLuminanceGainMap.width != width || lutLuminanceGainMap.height != height
+        ) {
+            PLog.e(
+                TAG,
+                "RAW residual inputs must be pixel-aligned: " +
+                    "lutGain=${lutLuminanceGainMap.width}x${lutLuminanceGainMap.height}, " +
+                    "gainmap=${width}x$height, " +
+                    "sdr=${sdrBase.width}x${sdrBase.height}, " +
+                    "hdr=${hdrReference.width}x${hdrReference.height}"
+            )
+            return null
+        }
+
+        val preTone = source.preToneSdr27001
+        if (preTone != null && (preTone.isRecycled || preTone.width != sdrBase.width ||
+                preTone.height != sdrBase.height || !Iris26978CFinalOutput.isHighPrecisionEncodedSdr27011(preTone))) return null
+        val lutLuminanceGainUpload = prepareUploadBitmap(lutLuminanceGainMap)
+        val sdrUpload = prepareUploadBitmap(sdrBase)
+        val hdrUpload = prepareUploadBitmap(hdrReference)
+        val lutLuminanceGainTexture = uploadBitmapTexture(lutLuminanceGainUpload.bitmap)
+        val sdrTexture = uploadBitmapTexture(sdrUpload.bitmap)
+        val hdrTexture = uploadBitmapTexture(hdrUpload.bitmap)
+        val target = createRenderTarget(width, height)
+        var preToneTexture = 0
+        var preToneUpload: UploadBitmap? = null
+        try {
+            if (preTone != null) {
+                preToneUpload = prepareUploadBitmap(preTone)
+                preToneTexture = uploadBitmapTexture(checkNotNull(preToneUpload).bitmap)
+            }
+            renderRawLumaResidualPass(
+                target = target,
+                lutLuminanceGainTexture = lutLuminanceGainTexture,
+                sdrTexture = sdrTexture,
+                hdrTexture = hdrTexture,
+                preToneTexture = preToneTexture,
+                minGainRatio = config.minGainRatio,
+                maxGainRatio = config.maxGainRatio,
+                strength = strength,
+            )
+            val gainmapBitmap = readAlphaBitmap(width, height) ?: return null
+            val gainmap = Gainmap(gainmapBitmap).apply {
+                setRatioMin(config.minGainRatio, config.minGainRatio, config.minGainRatio)
+                setRatioMax(config.maxGainRatio, config.maxGainRatio, config.maxGainRatio)
+                setGamma(1.0f, 1.0f, 1.0f)
+                setEpsilonSdr(EPSILON, EPSILON, EPSILON)
+                setEpsilonHdr(EPSILON, EPSILON, EPSILON)
+                setMinDisplayRatioForHdrTransition(config.minDisplayRatioForHdrTransition)
+                setDisplayRatioForFullHdr(fullHdrRatio)
+            }
+            return GainmapResult(gainmap, source.sourceKind, source.confidence)
+        } finally {
+            GLES30.glDeleteTextures(1, intArrayOf(lutLuminanceGainTexture), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(sdrTexture), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(hdrTexture), 0)
+            if (preToneTexture != 0) GLES30.glDeleteTextures(1, intArrayOf(preToneTexture), 0)
+            preToneUpload?.recycleIfTemporary()
+            target.release()
+            lutLuminanceGainUpload.recycleIfTemporary()
+            sdrUpload.recycleIfTemporary()
+            hdrUpload.recycleIfTemporary()
+        }
+    }
+
+    private fun renderRawLumaResidualPass(
+        target: RenderTarget,
+        lutLuminanceGainTexture: Int,
+        sdrTexture: Int,
+        hdrTexture: Int,
+        preToneTexture: Int,
+        minGainRatio: Float,
+        maxGainRatio: Float,
+        strength: Float,
+    ) {
+        GLES30.glUseProgram(rawLumaResidualProgram)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebufferId)
+        GLES30.glViewport(0, 0, target.width, target.height)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lutLuminanceGainTexture)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uLutLuminanceGainTexture"), 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sdrTexture)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uSdrTexture"), 1)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hdrTexture)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uHdrTexture"), 2)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (preToneTexture != 0) preToneTexture else sdrTexture)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uPreToneSdrTexture"), 3)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uRetune27001"), if (preToneTexture != 0) 1 else 0)
+        GLES30.glUniform1f(
+            GLES30.glGetUniformLocation(rawLumaResidualProgram, "uMinGainRatio"),
+            minGainRatio,
+        )
+        GLES30.glUniform1f(
+            GLES30.glGetUniformLocation(rawLumaResidualProgram, "uMaxGainRatio"),
+            maxGainRatio,
+        )
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uOffset"), EPSILON)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uStrength"), strength)
+        drawQuad(rawLumaResidualProgram)
+        checkGlError("renderRawLumaResidualPass")
+    }
+
+    private fun downsampleDimension(value: Int, downsample: Int): Int {
+        val safeDownsample = downsample.coerceAtLeast(1)
+        return ((value + safeDownsample - 1) / safeDownsample).coerceAtLeast(1)
+    }
+
+    private fun readAlphaBitmap(width: Int, height: Int): Bitmap? {
+        val rgba = LargeDirectBuffer.allocate(width.toLong() * height.toLong() * 4L, "gainmap alpha readback")
+            ?: return null
+        try {
+            GLES30.glReadPixels(0, 0, width, height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, rgba)
+            checkGlError("readAlphaBitmap")
+            rgba.position(0)
+
+            val alpha = ByteArray(width * height)
+            for (y in 0 until height) {
+                val srcRow = height - 1 - y
+                val srcOffset = srcRow * width * 4
+                val dstOffset = y * width
+                for (x in 0 until width) {
+                    alpha[dstOffset + x] = rgba.get(srcOffset + x * 4)
+                }
+            }
+            return Bitmap.createBitmap(width, height, Bitmap.Config.ALPHA_8).also {
+                it.copyPixelsFromBuffer(ByteBuffer.wrap(alpha))
+            }
+        } finally {
+            LargeDirectBuffer.free(rgba)
+        }
+    }
+
+    private fun uploadBitmapTexture(bitmap: Bitmap): Int {
+        val textures = IntArray(1)
+        GLES30.glGenTextures(1, textures, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[0])
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        try {
+            if (bitmap.config == Bitmap.Config.RGBA_F16) {
+                uploadHalfFloatBitmap(bitmap)
+            } else {
+                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+            }
+            checkGlError("uploadBitmapTexture")
+            return textures[0]
+        } catch (failure: Throwable) {
+            GLES30.glDeleteTextures(1, textures, 0)
+            throw failure
+        }
+    }
+
+    private fun uploadHalfFloatBitmap(bitmap: Bitmap) {
+        val byteCount = bitmap.byteCount.toLong()
+        val buffer = LargeDirectBuffer.allocate(byteCount, "gainmap RGBA_F16 upload")
+            ?: throw OutOfMemoryError("Failed to allocate ${byteCount}B for RGBA_F16 upload")
+        val unpack = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_UNPACK_ROW_LENGTH, unpack, 0)
+        try {
+            require(bitmap.rowBytes % 8 == 0 && bitmap.rowBytes / 8 >= bitmap.width)
+            bitmap.copyPixelsToBuffer(buffer)
+            buffer.position(0)
+            // F16 Bitmap rows may include padding; preserve native row geometry.
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, bitmap.rowBytes / 8)
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D,
+                0,
+                GLES30.GL_RGBA16F,
+                bitmap.width,
+                bitmap.height,
+                0,
+                GLES30.GL_RGBA,
+                GLES30.GL_HALF_FLOAT,
+                buffer
+            )
+        } finally {
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, unpack[0])
+            LargeDirectBuffer.free(buffer)
+        }
+    }
+
+    private fun prepareUploadBitmap(bitmap: Bitmap): UploadBitmap {
+        if (!bitmap.isRecycled && (bitmap.config == Bitmap.Config.ARGB_8888 || bitmap.config == Bitmap.Config.RGBA_F16)) {
+            return UploadBitmap(bitmap, isTemporary = false)
+        }
+        bitmap.copy(Bitmap.Config.ARGB_8888, false)?.let {
+            return UploadBitmap(it, isTemporary = true)
+        }
+
+        val converted = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+        Canvas(converted).drawBitmap(bitmap, 0f, 0f, null)
+        return UploadBitmap(converted, isTemporary = true)
+    }
+
+    private fun createRenderTarget(width: Int, height: Int): RenderTarget {
+        val textures = IntArray(1)
+        GLES30.glGenTextures(1, textures, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[0])
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            width,
+            height,
+            0,
+            GLES30.GL_RGBA,
+            GLES30.GL_UNSIGNED_BYTE,
+            null
+        )
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        val framebuffers = IntArray(1)
+        GLES30.glGenFramebuffers(1, framebuffers, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffers[0])
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER,
+            GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D,
+            textures[0],
+            0
+        )
+        checkGlError("createRenderTarget")
+        return RenderTarget(width, height, textures[0], framebuffers[0])
+    }
+
+    private fun ensureInitialized(): Boolean {
+        if (isInitialized) return true
+        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) return false
+        val version = IntArray(2)
+        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return false
+        val configAttribs = intArrayOf(
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0)) return false
+        val eglConfig = configs[0] ?: return false
+        eglContext = EGL14.eglCreateContext(
+            eglDisplay,
+            eglConfig,
+            EGL14.EGL_NO_CONTEXT,
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE),
+            0
+        )
+        if (eglContext == EGL14.EGL_NO_CONTEXT) return false
+        eglSurface = EGL14.eglCreatePbufferSurface(
+            eglDisplay,
+            eglConfig,
+            intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE),
+            0
+        )
+        if (eglSurface == EGL14.EGL_NO_SURFACE) return false
+        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return false
+
+        initBuffers()
+        val vertexShader = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER)
+        rawLumaResidualProgram = linkProgram(
+            vertexShader,
+            RAW_LUMA_RESIDUAL_FRAGMENT_SHADER,
+            "rawLumaResidual",
+        )
+        GLES30.glDeleteShader(vertexShader)
+        isInitialized = rawLumaResidualProgram != 0
+        return isInitialized
+    }
+
+    private fun initBuffers() {
+        vertexBuffer = ByteBuffer.allocateDirect(VERTICES.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+            put(VERTICES)
+            position(0)
+        }
+        texCoordBuffer = ByteBuffer.allocateDirect(TEX_COORDS.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+            put(TEX_COORDS)
+            position(0)
+        }
+        indexBuffer = ByteBuffer.allocateDirect(DRAW_ORDER.size * 2).order(ByteOrder.nativeOrder()).asShortBuffer().apply {
+            put(DRAW_ORDER)
+            position(0)
+        }
+    }
+
+    private fun drawQuad(program: Int) {
+        val positionHandle = GLES30.glGetAttribLocation(program, "aPosition")
+        val texCoordHandle = GLES30.glGetAttribLocation(program, "aTexCoord")
+        vertexBuffer?.let {
+            it.position(0)
+            GLES30.glEnableVertexAttribArray(positionHandle)
+            GLES30.glVertexAttribPointer(positionHandle, 2, GLES30.GL_FLOAT, false, 0, it)
+        }
+        texCoordBuffer?.let {
+            it.position(0)
+            GLES30.glEnableVertexAttribArray(texCoordHandle)
+            GLES30.glVertexAttribPointer(texCoordHandle, 2, GLES30.GL_FLOAT, false, 0, it)
+        }
+        indexBuffer?.let {
+            it.position(0)
+            GLES30.glDrawElements(GLES30.GL_TRIANGLES, DRAW_ORDER.size, GLES30.GL_UNSIGNED_SHORT, it)
+        }
+        if (positionHandle >= 0) GLES30.glDisableVertexAttribArray(positionHandle)
+        if (texCoordHandle >= 0) GLES30.glDisableVertexAttribArray(texCoordHandle)
+    }
+
+    private fun compileShader(type: Int, source: String): Int {
+        val shader = GLES30.glCreateShader(type)
+        GLES30.glShaderSource(shader, source)
+        GLES30.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            PLog.e(TAG, "Shader compile failed: ${GLES30.glGetShaderInfoLog(shader)}")
+            GLES30.glDeleteShader(shader)
+            return 0
+        }
+        return shader
+    }
+
+    private fun linkProgram(vertexShader: Int, fragmentSource: String, name: String): Int {
+        val fragmentShader = compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentSource)
+        if (vertexShader == 0 || fragmentShader == 0) return 0
+        val program = GLES30.glCreateProgram()
+        GLES30.glAttachShader(program, vertexShader)
+        GLES30.glAttachShader(program, fragmentShader)
+        GLES30.glLinkProgram(program)
+        GLES30.glDeleteShader(fragmentShader)
+        val linked = IntArray(1)
+        GLES30.glGetProgramiv(program, GLES30.GL_LINK_STATUS, linked, 0)
+        if (linked[0] == 0) {
+            PLog.e(TAG, "$name link failed: ${GLES30.glGetProgramInfoLog(program)}")
+            GLES30.glDeleteProgram(program)
+            return 0
+        }
+        return program
+    }
+
+    private fun checkGlError(label: String) {
+        val error = GLES30.glGetError()
+        if (error != GLES30.GL_NO_ERROR) {
+            throw IllegalStateException("$label GL error: 0x${Integer.toHexString(error)}")
+        }
+    }
+
+    private data class Config(
+        val minGainRatio: Float,
+        val maxGainRatio: Float,
+        val minDisplayRatioForHdrTransition: Float = 1.0f,
+        val downsample: Int,
+    )
+
+    private data class RenderTarget(
+        val width: Int,
+        val height: Int,
+        val textureId: Int,
+        val framebufferId: Int,
+    ) {
+        fun release() {
+            GLES30.glDeleteTextures(1, intArrayOf(textureId), 0)
+            GLES30.glDeleteFramebuffers(1, intArrayOf(framebufferId), 0)
+        }
+    }
+
+    private data class UploadBitmap(
+        val bitmap: Bitmap,
+        val isTemporary: Boolean,
+    ) {
+        fun recycleIfTemporary() {
+            if (isTemporary && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "GpuReferenceGainmapProducer"
+        private const val RAW_DOWNSAMPLE = RawGainmapMath.DOWNSAMPLE
+        private const val RAW_MIN_GAIN_RATIO = RawGainmapMath.MIN_GAIN_RATIO
+        private const val RAW_MAX_GAIN_RATIO = RawGainmapMath.MAX_GAIN_RATIO
+        private const val EPSILON = RawGainmapMath.OFFSET
+        private val RAW_CONFIG = Config(
+            minGainRatio = RAW_MIN_GAIN_RATIO,
+            maxGainRatio = RAW_MAX_GAIN_RATIO,
+            downsample = RAW_DOWNSAMPLE,
+        )
+        private val VERTICES = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+        private val TEX_COORDS = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
+        private val DRAW_ORDER = shortArrayOf(0, 1, 2, 1, 3, 2)
+
+        private val VERTEX_SHADER = """
+            #version 300 es
+            in vec2 aPosition;
+            in vec2 aTexCoord;
+            out vec2 vTexCoord;
+            void main() {
+                gl_Position = vec4(aPosition, 0.0, 1.0);
+                vTexCoord = aTexCoord;
+            }
+        """.trimIndent()
+
+        private val PHOTO_TONE_27003_FRAGMENT_SHADER = """
+            #version 300 es
+            precision highp float;
+            precision highp int;
+            precision highp sampler2D;
+            in vec2 vTexCoord;
+            out vec4 fragColor;
+            uniform sampler2D uPhoto;
+            uniform float uNaturalStrength27012;
+            uniform vec4 uLegacyTone[64];
+            uniform float uSaturation27005;
+            const float X[15] = float[15](0.0,0.025,0.05,0.10,0.15,0.20,0.30,0.40,0.50,0.60,0.70,0.80,0.90,0.95,1.0);
+            const float Y[15] = float[15](0.0,0.03529411926865578,0.06765545904636383,0.1349755823612213,0.19531956315040588,0.25849008560180664,0.37837374210357666,0.49663978815078735,0.6053968667984009,0.701880156993866,0.7922705411911011,0.8754631876945496,0.9493629336357117,0.9764705300331116,1.0);
+            const float S[15] = float[15](1.4704203605651858,1.3505665345056095,1.3170384396570447,1.272828962078989,1.234498198426148,1.2338722104732869,1.1906935753766288,1.133124186233352,1.022531857559813,0.9333750939208901,0.8664228582110888,0.7827133249556245,0.6149538074979168,0.5038422808450691,0.4348081350326527);
+            float decodeTone(float x) {
+                return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+            }
+            float encodeTone(float x) {
+                return x <= 0.0031308 ? 12.92*x : 1.055*pow(x, 1.0/2.4)-0.055;
+            }
+            float desiredTone(float luma) {
+                float q = clamp(encodeTone(luma),0.0,1.0);
+                int seg=0;
+                for (int i=1;i<14;i++) { if(q>X[i]) seg=i; }
+                float h=X[seg+1]-X[seg];
+                float t=(q-X[seg])/h;
+                float t2=t*t;
+                float t3=t2*t;
+                float y=(2.0*t3-3.0*t2+1.0)*Y[seg]+(t3-2.0*t2+t)*h*S[seg]+(-2.0*t3+3.0*t2)*Y[seg+1]+(t3-t2)*h*S[seg+1];
+                return decodeTone(clamp(y,0.0,1.0));
+            }
+            float legacyCode(int code) { return uLegacyTone[code/4][code%4]; }
+            float continuousTone27011(float value) {
+                float pos=clamp(value,0.0,1.0)*255.0;
+                int lo=int(floor(pos));
+                return mix(legacyCode(lo),legacyCode(min(lo+1,255)),fract(pos));
+            }
+            vec3 decodeRgb27011(vec3 v) {
+                return vec3(decodeTone(v.r),decodeTone(v.g),decodeTone(v.b));
+            }
+            // 27005: one common reference rendering, distinct from the user slider.
+            // Gentle endpoint-preserving contrast contraction and luma-preserving chroma.
+            // Limit chroma to the actual RGB gamut; never clip channels independently.
+            vec3 limitChroma27005(float lum, vec3 delta, float amount) {
+                float scale=amount;
+                for(int i=0;i<3;i++) {
+                    if(delta[i]>0.0) scale=min(scale,(1.0-lum)/delta[i]);
+                    if(delta[i]<0.0) scale=min(scale,-lum/delta[i]);
+                }
+                return clamp(vec3(lum)+max(scale,0.0)*delta,0.0,1.0);
+            }
+            vec3 softChroma27010(float lum, vec3 delta, float knee) {
+                float extent = max(max(delta.r,max(delta.g,delta.b))/max(1.0-lum,1e-6),
+                    -min(delta.r,min(delta.g,delta.b))/max(lum,1e-6));
+                if (extent > knee) {
+                    float span = 1.0-knee;
+                    float d = extent-knee;
+                    delta *= (knee+span*d/(span+d))/extent;
+                }
+                return vec3(lum)+delta;
+            }
+            vec3 referenceRender27005(vec3 rgb) {
+                const vec3 w=vec3(0.2126,0.7152,0.0722);
+                float spread=max(rgb.r,max(rgb.g,rgb.b))-min(rgb.r,min(rgb.g,rgb.b));
+                // Only strongly chromatic orange gets a small yellowward reference correction.
+                // Red, neutral, skin-like low-chroma and already yellow colors stay protected.
+                vec3 encoded=vec3(encodeTone(rgb.r),encodeTone(rgb.g),encodeTone(rgb.b));
+                float warmSpan=max(encoded.r-encoded.b,0.0);
+                float warmHue=(encoded.g-encoded.b)/max(warmSpan,1e-6);
+                float warmWeight=smoothstep(0.18,0.40,warmHue)*(1.0-smoothstep(0.72,0.93,warmHue))*smoothstep(0.45,0.78,spread);
+                encoded.g=min(1.0,encoded.g+0.055*warmSpan*warmWeight);
+                rgb.g=decodeTone(encoded.g);
+                float lum=dot(rgb,w);
+                // Tiny additional warm hue rotation only under strong chroma pressure.
+                // Preserve luminance of the established tone; avoid adding highlight exposure.
+                float pressure=smoothstep(0.60,0.94,max(encoded.r,max(encoded.g,encoded.b)))
+                    * smoothstep(0.55,0.90,warmSpan/max(encoded.r,1e-6));
+                float addedGreen=decodeTone(min(1.0,encoded.g+0.025*warmSpan*warmWeight*pressure))-rgb.g;
+                rgb += vec3(0.0,addedGreen,0.0)-vec3(w.g*addedGreen);
+                float q=encodeTone(lum);
+                float target=decodeTone(clamp(q+0.05*q*(1.0-q)*(0.5-q),0.0,1.0));
+                vec3 delta=rgb-vec3(lum);
+                // Preserve moderate colors; compress only the high-pressure boundary.
+                // 0.86 upper-gamut knee is calibrated against supplied SDR foliage pairs;
+                // low-luminance colors retain a wider safe region.
+                float referenceChroma=1.0-0.09*smoothstep(0.003,0.04,spread)*(1.0-smoothstep(0.15,0.75,spread));
+                float knee=mix(0.985,0.86,smoothstep(0.06,0.30,target));
+                vec3 natural=softChroma27010(target,delta*referenceChroma,knee);
+                // The slider remains independent. Zero is neutral and high values approach
+                // the gamut continuously instead of hitting a hard plateau at the boundary.
+                return softChroma27010(target,(natural-vec3(target))*uSaturation27005,0.985);
+            }
+            // Reference-calibrated encoded-luminance shoulder, applied in linear RGB
+            // before the only byte quantization. One common positive scale preserves
+            // hue and linear channel ratios. No spatial mask, noise filter, or black offset.
+            vec3 naturalTone27012(vec3 rgb, bool neutralInput) {
+                if (uNaturalStrength27012 <= 0.0) return rgb;
+                float lum=dot(rgb,vec3(0.2126,0.7152,0.0722));
+                float q=encodeTone(lum);
+                // Do not alter the existing deepest shadow toe, including saturated
+                // colors whose maximum channel can exceed the luminance.
+                if (q <= 0.045 || q >= 0.94) return rgb;
+                float onset=smoothstep(0.045,0.20,q);
+                float shadowWeight=1.0-smoothstep(0.23,0.62,q);
+                float midWeight=1.0-smoothstep(0.46,0.94,q);
+                float target=q*(1.0-uNaturalStrength27012*onset*(0.19*shadowWeight+0.12*midWeight));
+                float targetLinear=decodeTone(target);
+                if (neutralInput) return vec3(targetLinear);
+                return rgb*(targetLinear/lum);
+            }
+            void main() {
+                ivec2 size=textureSize(uPhoto,0);
+                // Bitmap upload row zero and readback row zero are both native top row.
+                ivec2 p=clamp(ivec2(vec2(vTexCoord.x,1.0-vTexCoord.y)*vec2(size)),ivec2(0),size-ivec2(1));
+                vec4 src=texelFetch(uPhoto,p,0);
+                vec3 encoded=clamp(src.rgb,0.0,1.0);
+                vec3 sourceLinear=decodeRgb27011(encoded);
+                const vec3 weights=vec3(0.2126,0.7152,0.0722);
+                float sourceLuma=dot(sourceLinear,weights);
+                if(sourceLuma<=0.0) { fragColor=vec4(0.0,0.0,0.0,src.a); return; }
+                vec3 mapped=vec3(continuousTone27011(encoded.r),continuousTone27011(encoded.g),continuousTone27011(encoded.b));
+                vec3 mappedLinear=decodeRgb27011(mapped);
+                // At the toe, apply a shared luminance gain instead of independently rounding
+                // weak RGB channels. Preserve their direction; blend back to the established
+                // 27010 channel curve in ordinary tones. No noise or spatial mask is generated.
+                float toeWeight=1.0-smoothstep(0.025,0.12,max(encoded.r,max(encoded.g,encoded.b)));
+                float toeTarget=decodeTone(continuousTone27011(encodeTone(sourceLuma)));
+                vec3 linearRgb=mix(mappedLinear,sourceLinear*(toeTarget/sourceLuma),toeWeight);
+                float peak=max(linearRgb.r,max(linearRgb.g,linearRgb.b));
+                float luma=dot(linearRgb,weights);
+                if(peak<=0.0 || luma<=0.0) { fragColor=vec4(0.0,0.0,0.0,src.a); return; }
+                float gain=max(1.0,min(desiredTone(luma)/luma,1.0/peak));
+                vec3 rgb=naturalTone27012(clamp(referenceRender27005(linearRgb*gain),0.0,1.0),
+                    encoded.r==encoded.g && encoded.g==encoded.b);
+                fragColor=vec4(encodeTone(rgb.r),encodeTone(rgb.g),encodeTone(rgb.b),src.a);
+            }
+        """.trimIndent()
+
+        /**
+         * Transfer the LUT's luminance ratio onto the complete linear-sRGB HDR reference.
+         * With sidecar = (SDR_after + offset) / (SDR_before + offset), the encoded gain is
+         * (HDR_before + offset) / (SDR_before + offset). LUT rendering changes the playback
+         * base. The C-private highlight-only policy then limits the added headroom
+         * with continuous knees and a positive, bounded luminance gain.
+         */
+        private val RAW_LUMA_RESIDUAL_FRAGMENT_SHADER = """
+            #version 300 es
+            precision highp float;
+            in vec2 vTexCoord;
+            out vec4 fragColor;
+            uniform sampler2D uLutLuminanceGainTexture;
+            uniform sampler2D uSdrTexture;
+            uniform sampler2D uHdrTexture;
+            uniform highp sampler2D uPreToneSdrTexture;
+            uniform int uRetune27001;
+            uniform float uMinGainRatio;
+            uniform float uMaxGainRatio;
+            uniform float uOffset;
+            uniform float uStrength;
+
+            float srgbToLinear(float value) {
+                float safeValue = max(value, 0.0);
+                return safeValue <= 0.04045
+                    ? safeValue / 12.92
+                    : pow((safeValue + 0.055) / 1.055, 2.4);
+            }
+
+            vec3 srgbToLinear(vec3 value) {
+                return vec3(
+                    srgbToLinear(value.r),
+                    srgbToLinear(value.g),
+                    srgbToLinear(value.b)
+                );
+            }
+
+            void main() {
+                vec3 sdrLinear = srgbToLinear(texture(uSdrTexture, vTexCoord).rgb);
+                vec3 hdrLinear = max(texture(uHdrTexture, vTexCoord).rgb, vec3(0.0));
+                const vec3 LINEAR_SRGB_LUMA = vec3(0.2126, 0.7152, 0.0722);
+                float sdrLuma = max(dot(sdrLinear, LINEAR_SRGB_LUMA), 0.0);
+                float hdrLuma = max(dot(hdrLinear, LINEAR_SRGB_LUMA), 0.0);
+                float lutLumaGain = max(
+                    texture(uLutLuminanceGainTexture, vTexCoord).r,
+                    0.0
+                );
+                float targetHdrLuma = max(
+                    (hdrLuma + uOffset) * lutLumaGain - uOffset,
+                    0.0
+                );
+                // Only genuine linear HDR headroom above reference white.
+                // Continuous SDR and HDR knees keep shadows/midtones at unity
+                // and avoid a hard gain boundary across gradual illumination.
+                float excess = max(targetHdrLuma - 1.0, 0.0);
+                float originalSdrLuma = sdrLuma;
+                vec3 originalEncoded = vec3(0.0);
+                if (uRetune27001 != 0) {
+                    originalEncoded = clamp(texture(uPreToneSdrTexture, vTexCoord).rgb, 0.0, 1.0);
+                    originalSdrLuma = max(dot(srgbToLinear(originalEncoded), LINEAR_SRGB_LUMA), 0.0);
+                }
+                float highlightWeight = smoothstep(0.40, 0.80, originalSdrLuma);
+                float headroomWeight = smoothstep(0.0, 0.50, excess);
+                float normalizedStrength = clamp(uStrength, 0.25, 2.0);
+                float capacity = uMaxGainRatio - 1.0;
+                float weightedExcess = excess / (originalSdrLuma + uOffset) * normalizedStrength;
+                float boundedBoost = capacity * weightedExcess /
+                    (capacity * (1.0 + normalizedStrength) + weightedExcess);
+                float strengthRatio = 1.0 + highlightWeight * headroomWeight * boundedBoost;
+                if (uRetune27001 != 0) {
+                    // Preserve the original incremental linear-light highlight pop,
+                    // not the old SDR brightness; keep the existing advertised HDR ceiling.
+                    float retainedHeadroom = (strengthRatio - 1.0) * (originalSdrLuma + uOffset);
+                    // 27002: the measured solar gain-map shoulder can be brighter in gain
+                    // than its center. Reduce only the extreme, nearly neutral shoulder's
+                    // incremental HDR light; keep the actual peak, SDR base, ordinary
+                    // highlights and chromatic detail. No spatial masks or blur.
+                    float colorSpread = max(max(originalEncoded.r, originalEncoded.g), originalEncoded.b)
+                        - min(min(originalEncoded.r, originalEncoded.g), originalEncoded.b);
+                    float extremeHeadroom = smoothstep(1.25, 3.0, excess);
+                    float shoulder = 1.0 - smoothstep(0.72, 0.96, originalSdrLuma);
+                    float neutralEvidence = 1.0 - smoothstep(0.10, 0.32, colorSpread);
+                    retainedHeadroom *= 1.0 - 0.15 * extremeHeadroom * shoulder * neutralEvidence;
+                    // 27005 Photo only: boost genuine highlight headroom, not SDR contrast.
+                    // Smooth gate on the exact new SDR base; preserve SDR-only pixels at unity.
+                    float newHighlight=smoothstep(0.40,0.80,sdrLuma);
+                    float hdrPop=1.0+0.22*newHighlight*smoothstep(0.10,1.0,excess)*(1.0-extremeHeadroom);
+                    retainedHeadroom *= hdrPop;
+                    strengthRatio = min(uMaxGainRatio, 1.0 + retainedHeadroom / (sdrLuma + uOffset));
+                }
+                float gainEv = log2(strengthRatio);
+                float minGainEv = log2(uMinGainRatio);
+                float maxGainEv = log2(uMaxGainRatio);
+                float normalized = (gainEv - minGainEv) / (maxGainEv - minGainEv);
+                fragColor = vec4(vec3(clamp(normalized, 0.0, 1.0)), 1.0);
+            }
+        """.trimIndent()
+
+    }
+}

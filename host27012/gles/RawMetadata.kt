@@ -1,0 +1,4 @@
+package com.hinnka.mycamera.processor.experimentc.original129.raw
+enum class RawNoiseProfileLayout{NONE,CAMERA2_CFA,DNG_RGB,CANONICAL_BAYER}
+data class RawMetadata(val whiteBalanceGains:FloatArray=floatArrayOf(1f,1f,1f,1f),val cfaPattern:Int=0,val mgcDenoiseCorrelation:FloatArray?=FloatArray(128){1f},val mgcDenoiseReadNoise:FloatArray?=floatArrayOf(.00003f,.00003f,.00003f),val mgcDenoiseShotNoise:FloatArray?=floatArrayOf(.0001f,.0001f,.0001f),val mgcSpatialStrengthMap:MgcSpatialStrengthMap?=null,val lensShadingMap:FloatArray?=null,val lensShadingMapWidth:Int=0,val lensShadingMapHeight:Int=0,val lensShadingMapGrid:FloatArray?=null,val noiseProfileLayout:RawNoiseProfileLayout=RawNoiseProfileLayout.NONE,val channelNoiseProfile:FloatArray=FloatArray(0)) {companion object{const val CFA_RGGB=0;const val CFA_BGGR=3}}
+internal object RawGlesProgram{fun linkFragment(v:String,f:String,label:String)=android.opengl.GLES30.link(v,f,label)}

@@ -1,0 +1,122 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+index cc191993b93fa952bae04895f515dd94177761e5..dedcccaf89e8967f5e1ce6f822e60f72d947d4c1 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+@@ -373,8 +373,13 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+                     "C Photo requires the donor's high-precision sRGB output"
+                 }
+                 preToneSdr27001 = originalSdr
++                val naturalStrength27012 = Iris26978CFinalOutput.naturalToneStrength27012(
++                    tuningSnr.denoise, preparation.finalShortGain)
+                 sdr = rawGpuGainmapProducer.recalibratePhoto27003(originalSdr,
+-                    Iris26978CFinalOutput.photoToneCurve27011(transaction.shadows27001), transaction.saturation27005)
++                    Iris26978CFinalOutput.photoToneCurve27011(transaction.shadows27001),
++                    transaction.saturation27005, naturalStrength27012)
++                motion27010("NATURAL_TONE", "strength=$naturalStrength27012 mergedSnr=${tuningSnr.denoise} " +
++                    "finalShortGain=${preparation.finalShortGain} toe=protected")
+                 stage("27011 continuous FP16 reference tone and color, saturation=${transaction.saturation27005}")
+                 motion27010("SDR_PRECISION", "input=RGBA_F16 output=ARGB_8888 quantization=final-only " +
+                     "mergedSnr=${tuningSnr.denoise} shadows=${transaction.shadows27001}")
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt
+index 3777df7c172e2ec31c7cc0d0898d1c2dcc043103..02a24e3b3e2fd2ffa739433a66d49dd27549aa9f 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt
+@@ -82,6 +82,19 @@ internal object Iris26978CFinalOutput {
+         }
+     }
+ 
++    // 27012: scene-independent shadow/midtone curve strength, with continuous protection
++    // for weak measured signal and post-capture exposure rescue. No HDR-ratio threshold.
++    // Missing/unreliable measurements retain the exact 27011 presentation.
++    internal fun naturalToneStrength27012(mergedSnr: Float?, finalShortGain: Float?): Float {
++        if (mergedSnr == null || finalShortGain == null || !mergedSnr.isFinite() ||
++            !finalShortGain.isFinite() || mergedSnr <= 0f || finalShortGain <= 0f) return 0f
++        fun shoulder(a: Float, b: Float, value: Float): Float {
++            val t = ((value - a) / (b - a)).coerceIn(0f, 1f)
++            return t * t * (3f - 2f * t)
++        }
++        return shoulder(8f, 32f, mergedSnr) * (1f - shoulder(2.5f, 4f, finalShortGain))
++    }
++
+     // 27002: exact seven-pair PCHIP preview transfer in linear-light Rec.709 luminance.
+     // Preserve legacy signed Shadows, apply one gamut-limited common RGB gain, no color tuning.
+     private val toneInput27002 = doubleArrayOf(0.0,0.025,0.05,0.10,0.15,0.20,0.30,0.40,0.50,0.60,0.70,0.80,0.90,0.95,1.0)
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+index af7c5c2afff697c9bdcfbfdb596e80ea06d159fe..1117e261458ebb0ee1fa6ea286750465c701abc7 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+@@ -44,10 +44,11 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+      * byte conversion. Retain the original high-precision bitmap for HDR headroom rebasing.
+      * The LUT entries are floating point and interpolated; no CPU pixel loop or extra blur.
+      */
+-    internal suspend fun recalibratePhoto27003(source: Bitmap, legacyTone: FloatArray, saturation27005: Float): Bitmap = withContext(dispatcher) {
++    internal suspend fun recalibratePhoto27003(source: Bitmap, legacyTone: FloatArray, saturation27005: Float, naturalStrength27012: Float): Bitmap = withContext(dispatcher) {
+         require(Iris26978CFinalOutput.isHighPrecisionEncodedSdr27011(source) &&
+             legacyTone.size == 256 && legacyTone.all { it.isFinite() && it in 0f..1f })
+         require(saturation27005.isFinite() && saturation27005 in 0f..2f)
++        require(naturalStrength27012.isFinite() && naturalStrength27012 in 0f..1f)
+         check(ensureInitialized()) { "27003 tone EGL initialization failed" }
+         if (photoTone27003Program == 0) {
+             val vs = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER)
+@@ -73,6 +74,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+             GLES30.glUniform1i(GLES30.glGetUniformLocation(photoTone27003Program, "uPhoto"), 0)
+             GLES30.glUniform4fv(GLES30.glGetUniformLocation(photoTone27003Program, "uLegacyTone[0]"), 64, legacyTone, 0)
+             GLES30.glUniform1f(GLES30.glGetUniformLocation(photoTone27003Program, "uSaturation27005"), saturation27005)
++            GLES30.glUniform1f(GLES30.glGetUniformLocation(photoTone27003Program, "uNaturalStrength27012"), naturalStrength27012)
+             // Only the final RGBA8 render quantizes. Do not introduce random chroma dither.
+             val dither = GLES30.glIsEnabled(GLES30.GL_DITHER)
+             GLES30.glDisable(GLES30.GL_DITHER)
+@@ -599,6 +601,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+             in vec2 vTexCoord;
+             out vec4 fragColor;
+             uniform sampler2D uPhoto;
++            uniform float uNaturalStrength27012;
+             uniform vec4 uLegacyTone[64];
+             uniform float uSaturation27005;
+             const float X[15] = float[15](0.0,0.025,0.05,0.10,0.15,0.20,0.30,0.40,0.50,0.60,0.70,0.80,0.90,0.95,1.0);
+@@ -682,6 +685,24 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 // the gamut continuously instead of hitting a hard plateau at the boundary.
+                 return softChroma27010(target,(natural-vec3(target))*uSaturation27005,0.985);
+             }
++            // Reference-calibrated encoded-luminance shoulder, applied in linear RGB
++            // before the only byte quantization. One common positive scale preserves
++            // hue and linear channel ratios. No spatial mask, noise filter, or black offset.
++            vec3 naturalTone27012(vec3 rgb, bool neutralInput) {
++                if (uNaturalStrength27012 <= 0.0) return rgb;
++                float lum=dot(rgb,vec3(0.2126,0.7152,0.0722));
++                float q=encodeTone(lum);
++                // Do not alter the existing deepest shadow toe, including saturated
++                // colors whose maximum channel can exceed the luminance.
++                if (q <= 0.045 || q >= 0.94) return rgb;
++                float onset=smoothstep(0.045,0.20,q);
++                float shadowWeight=1.0-smoothstep(0.23,0.62,q);
++                float midWeight=1.0-smoothstep(0.46,0.94,q);
++                float target=q*(1.0-uNaturalStrength27012*onset*(0.19*shadowWeight+0.12*midWeight));
++                float targetLinear=decodeTone(target);
++                if (neutralInput) return vec3(targetLinear);
++                return rgb*(targetLinear/lum);
++            }
+             void main() {
+                 ivec2 size=textureSize(uPhoto,0);
+                 // Bitmap upload row zero and readback row zero are both native top row.
+@@ -704,7 +725,8 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 float luma=dot(linearRgb,weights);
+                 if(peak<=0.0 || luma<=0.0) { fragColor=vec4(0.0,0.0,0.0,src.a); return; }
+                 float gain=max(1.0,min(desiredTone(luma)/luma,1.0/peak));
+-                vec3 rgb=clamp(referenceRender27005(linearRgb*gain),0.0,1.0);
++                vec3 rgb=naturalTone27012(clamp(referenceRender27005(linearRgb*gain),0.0,1.0),
++                    encoded.r==encoded.g && encoded.g==encoded.b);
+                 fragColor=vec4(encodeTone(rgb.r),encodeTone(rgb.g),encodeTone(rgb.b),src.a);
+             }
+         """.trimIndent()
+diff --git a/app/version.properties b/app/version.properties
+index 909453746b64da0964a9a4b96076477acbc79be5..30efef6bcbfc4fee724ebb58f182dd6d5cfa49f9 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727011
+-VERSION_BUILD=27011
++VERSION_NAME=0.9727012
++VERSION_BUILD=27012
