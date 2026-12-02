@@ -1,0 +1,483 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+index e5d671743b1cccd273b37e30c8ead4214f4afd4d..98506828a11f7e9226f5c30e81ad5a55135b15d2 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+@@ -2176,7 +2176,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 referenceSnr = kernelTuning.referenceSnr,
+                 frameCount = frames.size,
+                 mergeGradientThreshold = PhotonCoreImagingTuning.fusion.mergeGradientThreshold,
+-            )
++            ).copy(coherenceScale = 0.05f)
+             val sabreResolveParameters = MgcSabreResolveTuning.build(
+                 referenceSnr = kernelTuning.referenceSnr,
+                 desiredExposureProduct = frames.first().desiredExposureProduct,
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcSharpen.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcSharpen.kt
+index ec39429b865589e37690ce1dd70163edb44b6cc3..78d3d1c1cb87aedb7b904e8610b2bce37ecc0711 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcSharpen.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcSharpen.kt
+@@ -156,14 +156,31 @@ internal class GlesMgcSharpen {
+         private val lowerScale = 1f - attenuation
+         private val upperScale = 1f + attenuation
+ 
++        private val photo27015 = curves.size == 84
++        private val response27015 = FloatArray(18 * 4)
++        private val slopes27015 = FloatArray(17 * 3)
+         init {
+-            require(curves.size == 30)
++            require(curves.size == 30 || photo27015)
++            val legacyOffset = if (photo27015) 54 else 0
++            if (photo27015) {
++                val x = MgcSharpenCurveBuilder.contrastKnots27015
++                for (i in x.indices) {
++                    response27015[4 * i] = x[i]
++                    for (band in 0..2) {
++                        val delta = curves[3 * i + band]
++                        require(delta.isFinite() && x[i] + delta >= 0f)
++                        response27015[4 * i + band + 1] = delta
++                        if (i < x.lastIndex) slopes27015[3 * i + band] =
++                            (curves[3 * (i + 1) + band] - delta) / (x[i + 1] - x[i])
++                    }
++                }
++            }
+             for (band in 0..2) {
+                 for (k in 0..3) {
+-                    val x0 = curves[5 * band + k]
+-                    val x1 = curves[5 * band + k + 1]
+-                    val y0 = curves[15 + 5 * band + k]
+-                    val y1 = curves[15 + 5 * band + k + 1]
++                    val x0 = curves[legacyOffset + 5 * band + k]
++                    val x1 = curves[legacyOffset + 5 * band + k + 1]
++                    val y0 = curves[legacyOffset + 15 + 5 * band + k]
++                    val y1 = curves[legacyOffset + 15 + 5 * band + k + 1]
+                     require(x1 > x0) { "Sharpen knots must increase: band=$band segment=$k" }
+                     knots[band * 4 + k] = x0
+                     values[band * 4 + k] = y0
+@@ -178,6 +195,11 @@ internal class GlesMgcSharpen {
+             GLES30.glUniform1fv(location("uKnots"), knots.size, knots, 0)
+             GLES30.glUniform1fv(location("uValues"), values.size, values, 0)
+             GLES30.glUniform1fv(location("uSlopes"), slopes.size, slopes, 0)
++            GLES30.glUniform1i(location("uPhotoContrast27015"), if (photo27015) 1 else 0)
++            if (photo27015) {
++                GLES30.glUniform4fv(location("uSharpenResponse"), 18, response27015, 0)
++                GLES30.glUniform3fv(location("uSharpenSlope"), 17, slopes27015, 0)
++            }
+             GLES30.glUniform1f(location("uLowerScale"), lowerScale)
+             GLES30.glUniform1f(location("uUpperScale"), upperScale)
+         }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcSharpenShaders.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcSharpenShaders.kt
+index 12c4091d85c97870ebb8046db6f7457c67b303ae..2b5298df61e5d4ec0eafeffe29180440e55abb90 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcSharpenShaders.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/GlesMgcSharpenShaders.kt
+@@ -73,6 +73,9 @@ internal object GlesMgcSharpenShaders {
+         uniform float uKnots[12];
+         uniform float uValues[12];
+         uniform float uSlopes[12];
++        uniform bool uPhotoContrast27015;
++        uniform highp vec4 uSharpenResponse[18];
++        uniform highp vec3 uSharpenSlope[17];
+         uniform float uLowerScale;
+         uniform float uUpperScale;
+ 
+@@ -91,6 +94,20 @@ internal object GlesMgcSharpenShaders {
+         // Odd, piecewise linear response through the curve points; the last segment extrapolates.
+         float bandResponse(int band, float d) {
+             float magnitude = abs(d);
++            if (uPhotoContrast27015 && band < 2) {
++                int lower = 0;
++                int upper = 17;
++                vec4 lastResponse = uSharpenResponse[upper];
++                if (magnitude >= lastResponse.x) return d + sign(d) * lastResponse[band + 1];
++                while (upper - lower > 1) {
++                    int middle = (upper + lower) / 2;
++                    if (magnitude < uSharpenResponse[middle].x) upper = middle;
++                    else lower = middle;
++                }
++                vec4 start = uSharpenResponse[lower];
++                float correction = start[band + 1] + uSharpenSlope[lower][band] * (magnitude - start.x);
++                return d + sign(d) * correction;
++            }
+             int first = band * 4;
+             int segment = magnitude >= uKnots[first + 3] ? 3
+                 : magnitude >= uKnots[first + 2] ? 2
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt
+index 959a5fe9e449aa608420d3065f704b05d499fa6f..fe4362e31bdf645c8549ef36426c9e2fc6c4fbbf 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt
+@@ -247,7 +247,10 @@ internal object Iris26998MgcGpuDenoiseConfig {
+ 
+         val observation = observedStackNoise.takeIf { useSpatialModel || useSabreModel }
+         val effectiveSnr = observation?.snr ?: tuningSnr
+-        val captureScales = observation?.let { MgcRawMaxDenoiseTuning.atSnr(effectiveSnr) }
++        val useDonorRawMax27015 = adjustablePhoto27008 && useSabreModel
++        val captureScales = observation?.takeUnless { useDonorRawMax27015 }?.let { MgcRawMaxDenoiseTuning.atSnr(effectiveSnr) }
++        // Upstream currentApp uses measured SNR for table selection, propagated noise for filtering.
++        val filterObservation = observation.takeUnless { useDonorRawMax27015 }
+         val lumaConfig = if (lumaEnabled) {
+             val selectedLumaPoints = if (useSabreModel) {
+                 sabreLumaTuningPoints.map { point ->
+@@ -265,7 +268,9 @@ internal object Iris26998MgcGpuDenoiseConfig {
+                 lumaTuningPoints
+             }
+             val lumaTuning = applyCoreDenoiseScales(
+-                tuning = interpolateTuning(effectiveSnr, selectedLumaPoints),
++                tuning = if (useDonorRawMax27015) MgcRawMaxDenoiseTuning.sabreAtSnr27015(effectiveSnr).let {
++                    Tuning(it.strength, it.revert, it.outlier)
++                } else interpolateTuning(effectiveSnr, selectedLumaPoints),
+                 globalStrengthScale = if (adjustablePhoto27008) 1f else finiteLumaScale,
+                 strengthLevelScales = coreTuning.denoise.lumaStrengthScale.toFloatArray()
+                     .multiplyLevels(captureScales?.lumaStrength).multiplyLevels(if (!adjustablePhoto27008) lumaBands1291 else FloatArray(5) {
+@@ -277,7 +282,7 @@ internal object Iris26998MgcGpuDenoiseConfig {
+                 outlierLevelScales = coreTuning.denoise.outlierRejectionScale.toFloatArray(),
+             )
+             LumaDenoiseConfig(
+-                q14Noise = observation?.luma ?: MgcLumaNoiseModel.prepareQ14Noise(
++                q14Noise = filterObservation?.luma ?: MgcLumaNoiseModel.prepareQ14Noise(
+                     normalizedRgbRead = rgbRead,
+                     normalizedRgbShot = rgbShot,
+                     whiteBalance = rgbWhiteBalance,
+@@ -293,7 +298,9 @@ internal object Iris26998MgcGpuDenoiseConfig {
+ 
+         val chromaConfig = if (chromaEnabled) {
+             val chromaTuning = applyCoreDenoiseScales(
+-                tuning = interpolateTuning(effectiveSnr, chromaTuningPoints),
++                tuning = if (useDonorRawMax27015) MgcRawMaxDenoiseTuning.chromaAtSnr27015(effectiveSnr).let {
++                    Tuning(it.strength, it.revert, it.outlier)
++                } else interpolateTuning(effectiveSnr, chromaTuningPoints),
+                 globalStrengthScale = if (adjustablePhoto27008) 1f else finiteChromaScale,
+                 strengthLevelScales = coreTuning.denoise.chromaStrengthScale.toFloatArray()
+                     .multiplyLevels(captureScales?.chromaStrength).multiplyLevels(if (!adjustablePhoto27008) chromaBands1291 else FloatArray(5) {
+@@ -310,7 +317,7 @@ internal object Iris26998MgcGpuDenoiseConfig {
+                 outputHeight = maxOf(1, (fullHeight * outputScale).roundToInt()),
+             ).log2Downsample
+             ChromaDenoiseConfig(
+-                q14Noise = observation?.chroma ?: MgcChromaNoiseModel.prepareQ14Noise(
++                q14Noise = filterObservation?.chroma ?: MgcChromaNoiseModel.prepareQ14Noise(
+                     normalizedRgbRead = rgbRead,
+                     normalizedRgbShot = rgbShot,
+                     whiteBalance = rgbWhiteBalance,
+@@ -333,7 +340,7 @@ internal object Iris26998MgcGpuDenoiseConfig {
+ 
+         return GpuDenoiseConfig(
+             whiteBalance = rgbWhiteBalance,
+-            responseOffset = coreTuning.denoise.frequencyResponse.responseOffset,
++            responseOffset = if (useDonorRawMax27015) 6.5f else coreTuning.denoise.frequencyResponse.responseOffset,
+             responseCosineOffset = coreTuning.denoise.frequencyResponse.cosineOffset,
+             measureMoireEnabled = measureMoireEnabled,
+             spatialStrengthQ8 = spatialStrengthMap?.q8,
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcRawMaxDenoiseTuning.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcRawMaxDenoiseTuning.kt
+index f9a3fe4b86232e2bcf9be33684a494c4d350bf36..5808536dc3e63f9d973f2098e25440c033b06182 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcRawMaxDenoiseTuning.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcRawMaxDenoiseTuning.kt
+@@ -63,4 +63,38 @@ internal object MgcRawMaxDenoiseTuning {
+             mix(low.scales.lumaRevert, high.scales.lumaRevert),
+         )
+     }
++
++    // bjzhou 946a887deb70e36b3d0fc2da9edbbc4759ea3417: currentApp RAWmax
++    // absolute FinishRaw tuning, rather than multiplying the old binarypb rows.
++    // Isolated to C OFF Photo; old atSnr() remains available for legacy owners.
++    data class AbsoluteTuning(val strength: FloatArray, val revert: FloatArray, val outlier: FloatArray)
++    private val detailSnr27015 = floatArrayOf(4f, 8f, 16f, 32f, 48f, 64f)
++    private val sabreAbsolute27015 = listOf(
++        AbsoluteTuning(floatArrayOf(0.25f, 0.6875f, 0.15625f, 0.515625f, 0.21875f), floatArrayOf(0.3125f, 0.3125f, 0.3125f, 0.3125f, 0.3125f), floatArrayOf(0.5151604f, 0.18844785f, 0.19883858f, 0.19362228f, 0.28216326f)),
++        AbsoluteTuning(floatArrayOf(0.24375f, 0.68125004f, 0.15f, 0.4625f, 0.1875f), floatArrayOf(0.3125f, 0.3125f, 0.3125f, 0.3125f, 0.3125f), floatArrayOf(0.49399844f, 0.2109969f, 0.21139964f, 0.23744334f, 0.32031026f)),
++        AbsoluteTuning(floatArrayOf(0.22708333f, 0.6645833f, 0.13333334f, 0.32083333f, 0.10416666f), floatArrayOf(0.3125f, 0.3125f, 0.3125f, 0.3125f, 0.3125f), floatArrayOf(0.43756643f, 0.2711277f, 0.24489574f, 0.35429952f, 0.42203552f)),
++        AbsoluteTuning(floatArrayOf(0.246875f, 0.33749998f, 0.10625f, 0.18568751f, 0.04375f), floatArrayOf(0.3125f, 0.3125f, 0.3125f, 0.3125f, 0.3125f), floatArrayOf(0.4771388f, 0.42619732f, 0.33501172f, 0.34204027f, 0.22706357f)),
++        AbsoluteTuning(floatArrayOf(0.303f, 0.125f, 0.09375f, 0.14281249f, 0.03125f), floatArrayOf(0.3125f, 0.3125f, 0.3125f, 0.3125f, 0.3125f), floatArrayOf(0.52233106f, 0.50953346f, 0.38392365f, 0.2949154f, 0.063173875f)),
++        AbsoluteTuning(floatArrayOf(0.303f, 0.125f, 0.09375f, 0.14281249f, 0.03125f), floatArrayOf(0.3125f, 0.3125f, 0.3125f, 0.3125f, 0.3125f), floatArrayOf(0.52233106f, 0.50953346f, 0.38392365f, 0.2949154f, 0.063173875f)),
++    )
++    private val chromaAbsolute27015 = listOf(
++        AbsoluteTuning(floatArrayOf(0.625f, 0.625f, 0.625f, 0.21875f, 0.3125f), floatArrayOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f), floatArrayOf(0.0f, 5.0f, 5.0f, 4.0f, 4.0f)),
++        AbsoluteTuning(floatArrayOf(0.625f, 0.625f, 0.55f, 0.125f, 0.2125f), floatArrayOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f), floatArrayOf(0.0f, 5.0f, 5.0f, 4.0f, 4.0f)),
++        AbsoluteTuning(floatArrayOf(0.625f, 0.55f, 0.5f, 0.11f, 0.15f), floatArrayOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f), floatArrayOf(0.0f, 5.0f, 5.0f, 4.0f, 4.0f)),
++        AbsoluteTuning(floatArrayOf(0.625f, 0.5f, 0.5f, 0.1f, 0.125f), floatArrayOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f), floatArrayOf(0.0f, 5.0f, 5.0f, 4.0f, 4.0f)),
++        AbsoluteTuning(floatArrayOf(0.625f, 0.5f, 0.5f, 0.1f, 0.125f), floatArrayOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f), floatArrayOf(0.0f, 5.0f, 5.0f, 4.0f, 4.0f)),
++        AbsoluteTuning(floatArrayOf(0.625f, 0.5f, 0.5f, 0.1f, 0.125f), floatArrayOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f), floatArrayOf(0.0f, 5.0f, 5.0f, 4.0f, 4.0f)),
++    )
++    fun sabreAtSnr27015(snr: Float): AbsoluteTuning = interpolate27015(snr, sabreAbsolute27015)
++    fun chromaAtSnr27015(snr: Float): AbsoluteTuning = interpolate27015(snr, chromaAbsolute27015)
++    private fun interpolate27015(snr: Float, rows: List<AbsoluteTuning>): AbsoluteTuning {
++        val x = snr.takeIf { it.isFinite() && it >= 0f } ?: detailSnr27015.first()
++        val upper = detailSnr27015.indexOfFirst { it > x }.let { if (it < 0) detailSnr27015.lastIndex else it }
++        val lower = if (x >= detailSnr27015.last()) detailSnr27015.lastIndex else (upper - 1).coerceAtLeast(0)
++        val t = if (lower == upper) 0f else (x - detailSnr27015[lower]) / (detailSnr27015[upper] - detailSnr27015[lower])
++        val a = rows[lower]
++        val b = rows[upper]
++        fun mix(a: FloatArray, b: FloatArray) = FloatArray(a.size) { a[it] + (b[it] - a[it]) * t }
++        return AbsoluteTuning(mix(a.strength, b.strength), mix(a.revert, b.revert), mix(a.outlier, b.outlier))
++    }
+ }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpenCurveBuilder.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpenCurveBuilder.kt
+index 036b2068eb26301b67c0d6f670559147ea311986..890d2ab11de0ee6f36435a4987d67007796283e0 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpenCurveBuilder.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/MgcSharpenCurveBuilder.kt
+@@ -12,12 +12,14 @@ internal object MgcSharpenCurveBuilder {
+         val interpolation: Float,
+     ) {
+         val mainGains: List<Float>
+-            get() = (0..2).map { points[17 + 5 * it] / points[2 + 5 * it] }
++            get() = if (points.size == 30) (0..2).map { points[17 + 5 * it] / points[2 + 5 * it] }
++            else listOf(1f + points[3 * 14], 1f + points[3 * 14 + 1], points[54 + 27] / points[54 + 12])
+     }
+ 
+     fun build(snr: Float, tuning: PhotonSharpenTuning, curveStrength: Float = 1f): Selection {
+         require(curveStrength.isFinite() && curveStrength in 0f..2f)
+         require(snr.isFinite() && snr >= 0f)
++        if (tuning.adaptiveMaster27007) return buildPhoto27015(snr, tuning, curveStrength)
+         val nodes = tuning.nodes
+         // Revalidate the list at the boundary: callers may have supplied a mutable List.
+         require(nodes.isNotEmpty() && nodes.zipWithNext().all { (a, b) -> a.snr < b.snr })
+@@ -67,6 +69,75 @@ internal object MgcSharpenCurveBuilder {
+         return Selection(result, lower.snr, upper.snr, t)
+     }
+ 
++    // bjzhou 946a887, absolute input contrast knots and signed output-input deltas.
++    internal val contrastKnots27015 = floatArrayOf(
++        0f, .0001f, .0002f, .0005f, .001f, .0015f, .00433333f, .008f,
++        .0088f, .01f, .014f, .02f, .024f, .03f, 1f, 1.405f, 2f, 3f,
++    )
++    private val snrKnots27015 = floatArrayOf(4f, 8f, 16f, 32f, 48f, 64f)
++    private val low0 = floatArrayOf(
++        0f, .00001289062f, .00002578124f, .00006445312f, .00012890623f, .00019335929f, .00055859314f,
++        .003525266f, .0041725393f, .00514345f, .00837982f, .013234373f, .014781248f, .017101558f,
++        .017101558f, .017101558f, .017101558f, .017101558f,
++    )
++    private val low1 = floatArrayOf(
++        0f, .00001289062f, .00002578124f, .00006445312f, .00012890623f, .00019335936f, .0013614494f,
++        .0028730987f, .0032029126f, .0036976333f, .0053467047f, .00782031f, .009367186f, .011687499f,
++        .011687499f, .011687499f, .011687499f, .011687499f,
++    )
++    private val mid0 = floatArrayOf(
++        0f, .000012890626f, .000025781252f, .00006445314f, .00012890628f, .0005144942f, .0026994897f,
++        .0055271373f, .0061440784f, .007069489f, .010154193f, .014781248f, .016328124f, .018648433f,
++        .018648433f, .018648433f, .018648433f, .018648433f,
++    )
++    private val mid1 = floatArrayOf(
++        0f, .000012890626f, .000025781252f, .00006445314f, .0003029848f, .00054151635f, .0018931939f,
++        .0036424284f, .0040240786f, .004596554f, .006504807f, .0093671875f, .010914061f, .013234373f,
++        .013234373f, .013234373f, .013234373f, .013234373f,
++    )
++    private val high0 = floatArrayOf(
++        0f, .00035234375f, .0007046875f, .0017617188f, .0035234375f, .0052851564f, .015268218f,
++        .0281875f, .03100625f, .035234373f, .04932813f, .070468746f, .07201563f, .07433594f,
++        .07433594f, .07433594f, .07433594f, .07433594f,
++    )
++    private val high1 = floatArrayOf(
++        0f, -.000030507812f, -.000062958934f, -.00016031231f, -.00032256794f, -.00048482354f, -.0014042708f,
++        -.0025941466f, -.0028537554f, -.0032431688f, -.004541214f, -.006488281f, -.004941406f, -.002621094f,
++        -.002621094f, -.002621094f, -.002621094f, -.002621094f,
++    )
++    private val donorBands27015 = listOf(low0 to low1, mid0 to mid1, high0 to high1,
++        high0 to high1, high0 to high1, high0 to high1)
++
++    private fun buildPhoto27015(snr: Float, tuning: PhotonSharpenTuning, strength: Float): Selection {
++        val upper = snrKnots27015.indexOfFirst { it >= snr }.let { if (it < 0) snrKnots27015.lastIndex else it }
++        val lower = if (snr >= snrKnots27015.last()) snrKnots27015.lastIndex else (upper - 1).coerceAtLeast(0)
++        val t = if (lower == upper) 0f else ((snr - snrKnots27015[lower]) / (snrKnots27015[upper] - snrKnots27015[lower])).coerceIn(0f, 1f)
++        val a = donorBands27015[lower]; val b = donorBands27015[upper]
++        // Retain the third existing Iris frequency control, which has no nonzero donor delta.
++        // Keep the legacy third-band curve exactly, separately from the new two-band response.
++        val legacy = build(snr, tuning.copy(adaptiveMaster27007 = false), strength).points
++        val result = FloatArray(contrastKnots27015.size * 3 + legacy.size)
++        val contrast = tuning.contrast27003
++        for (i in contrastKnots27015.indices) {
++            val x = contrastKnots27015[i]
++            // Low/main controls map to the donor's low (0.008) and main (0.02) response knots.
++            val mainWeight = ((x - .008f) / (.02f - .008f)).coerceIn(0f, 1f)
++            val contrastScale = contrast.low * (1f - mainWeight) + contrast.main * mainWeight
++            // Retain high-contrast softening as an independent control with a unit-slope tail.
++            val highWeight = ((x - .02f) / (.03f - .02f)).coerceIn(0f, 1f)
++            for (band in 0..1) {
++                val da = if (band == 0) a.first[i] else a.second[i]
++                val db = if (band == 0) b.first[i] else b.second[i]
++                val amount = tuning.amount[band] * strength
++                val delta = (da * (1f - t) + db * t) * amount * contrastScale
++                val highSoftening = (1f - contrast.high) * minOf(x, .03f) * highWeight * amount.coerceAtMost(1f)
++                result[3 * i + band] = (delta - highSoftening).coerceAtLeast(-x)
++            }
++        }
++        legacy.copyInto(result, contrastKnots27015.size * 3)
++        return Selection(result, snrKnots27015[lower], snrKnots27015[upper], t)
++    }
++
+     private fun points(curve: PhotonSharpenCurve): FloatArray = with(curve) {
+         floatArrayOf(
+             0f, lowContrastInput, mainContrastInput, highContrastInput, highContrastInput + tailSpan,
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+index d6d05f85796797ad4f82666216e3ff1f34b6701d..b00f43afeaaaf8c439c50120df018f9a16e4bd3b 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+@@ -1217,7 +1217,7 @@ class RawDemosaicProcessor {
+                     MgcSpatialGpuDenoiseMode.BYPASS_DEFAULT_DENOISE ->
+                         error("Bypass mode has no MGC full-resolution pass")
+                 }
+-                val tuningSnr = checkNotNull(metadata.mgcDenoiseTuningSnr?.takeIf {
++                val propagatedSnr = checkNotNull(metadata.mgcDenoiseTuningSnr?.takeIf {
+                     it.isFinite() && it >= 0f
+                 }) {
+                     "MGC $mode default denoise is missing output-frame SNR"
+@@ -1229,6 +1229,14 @@ class RawDemosaicProcessor {
+                 }.onFailure { error ->
+                     PLog.w(TAG, "MGC $mode could not measure merged noise", error)
+                 }.getOrNull()
++                // Capture already selects the system Camera2 profile with the Pixel 8 Pro fallback.
++                // Donor RAWmax uses measured merged SNR; if unavailable, use reference SNR * sqrt(N).
++                val tuningSnr = com.hinnka.mycamera.processor.experimentc.original129.processor.MgcSpatialMergeTuning.mergedSnr(
++                    referenceSnr = metadata.mgcSharpenTuningSnr ?: 0f,
++                    frameCount = metadata.frameCount,
++                )
++                DngCaptureDiagnostics.put("denoise.propagatedSnr", propagatedSnr)
++                DngCaptureDiagnostics.put("denoise.tuningSnr", observedStackNoise?.snr ?: tuningSnr)
+                 val denoiseConfig = checkNotNull(
+                     Iris26998MgcGpuDenoiseConfig.prepareRawGpuDenoiseConfig(
+                         fullWidth = width,
+@@ -3403,8 +3411,13 @@ class RawDemosaicProcessor {
+                         it.isFinite() && it in
+                             MeteringSystem.RAW_EXPOSURE_MIN_EV..MeteringSystem.RAW_EXPOSURE_MAX_EV
+                     }
++                val refreshSourceBaseline27015 = photonSharpenTuning.adaptiveMaster27007 &&
++                    forceRegeneratePhotonPgtm && DngBaselineExposure.sanitize(actualMetadata.baselineExposure) != 0f &&
++                    actualMetadata.iso > 0 && actualMetadata.shutterSpeed > 0L &&
++                    actualMetadata.aperture.isFinite() && actualMetadata.aperture > 0f &&
++                    actualMetadata.exposureCompensation.isFinite()
+                 val usePersistedCaptureAe =
+-                    persistedHdrRatio != null && persistedSourceToShortGain != null
++                    persistedHdrRatio != null && persistedSourceToShortGain != null && !refreshSourceBaseline27015
+                 val estimatedExposure = if (usePersistedCaptureAe) {
+                     null
+                 } else {
+@@ -3412,6 +3425,7 @@ class RawDemosaicProcessor {
+                         request = RawSceneExposureMatcher.createRequest(
+                             context = context,
+                             metadata = actualMetadata,
++                            calibrateSourceBaseline27015 = photonSharpenTuning.adaptiveMaster27007,
+                             maxHdrRatio = ContentRepository.getInstance(context)
+                                 .userPreferencesRepository.userPreferences.firstOrNull()
+                                 ?.mlAeMaxHdrRatio
+@@ -7729,6 +7743,8 @@ class RawDemosaicProcessor {
+                 rgbGains = rgbGains,
+                 rgbTransform = meteringRgbTransform,
+                 lensShadingStats = lensShadingStats,
++                meteringBaselineGain27015 = if (request.calibrateSourceBaseline27015 && !restoreFallbackBaselineExposure)
++                    DngBaselineExposure.exactGain(metadata.baselineExposure) else 1f,
+             ) ?: return null
+ 
+             val fastMomentsStats = suppliedFastMomentsRawStats ?: if (
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureEstimator.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureEstimator.kt
+index b0ff081a534d090269abbd72d55ab828d6871c4c..3b94bc38e1aa2909e4e0f00524877afbcc92f2b2 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureEstimator.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureEstimator.kt
+@@ -562,6 +562,7 @@ internal object RawSceneExposureMath {
+         rgbGains: FloatArray,
+         rgbTransform: FloatArray,
+         lensShadingStats: RawSceneAERawStats? = null,
++        meteringBaselineGain27015: Float = 1f,
+     ): FloatArray? {
+         val pixelCount = width * height
+         if (width != INPUT_WIDTH || height != INPUT_HEIGHT ||
+@@ -575,6 +576,7 @@ internal object RawSceneExposureMath {
+         }
+         if (lensShadingStats != null && lensShadingStats.sourceBounds.size < 4) return null
+ 
++        require(meteringBaselineGain27015.isFinite() && meteringBaselineGain27015 > 0f)
+         val output = FloatArray(cameraRgb.size)
+         for (y in 0 until height) {
+             val v = (y + 0.5f) / height.toFloat()
+@@ -604,18 +606,18 @@ internal object RawSceneExposureMath {
+                     .coerceIn(0f, 1f)
+                 val blue = (cameraRgb[inputOffset + 2] * lscBlue * rgbGains[2])
+                     .coerceIn(0f, 1f)
+-                val transformedRed = (
++                val transformedRed = ((
+                     rgbTransform[0] * red + rgbTransform[1] * green +
+                         rgbTransform[2] * blue
+-                    ).coerceIn(0f, 1f)
+-                val transformedGreen = (
++                    ) * meteringBaselineGain27015).coerceIn(0f, 1f)
++                val transformedGreen = ((
+                     rgbTransform[3] * red + rgbTransform[4] * green +
+                         rgbTransform[5] * blue
+-                    ).coerceIn(0f, 1f)
+-                val transformedBlue = (
++                    ) * meteringBaselineGain27015).coerceIn(0f, 1f)
++                val transformedBlue = ((
+                     rgbTransform[6] * red + rgbTransform[7] * green +
+                         rgbTransform[8] * blue
+-                    ).coerceIn(0f, 1f)
++                    ) * meteringBaselineGain27015).coerceIn(0f, 1f)
+                 if (!transformedRed.isFinite() || !transformedGreen.isFinite() ||
+                     !transformedBlue.isFinite()
+                 ) {
+@@ -1324,8 +1326,10 @@ internal object RawSceneExposureEstimator {
+         configuredMaxHdrRatio: Float = RawSceneExposureMath.FAST_MOMENTS_MAX_HDR_RATIO,
+         useLensSensitivity: Boolean = false,
+         mergedRenderingSnr27011: Float? = null,
++        calibrateSourceBaseline27015: Boolean = false,
+     ): RawSceneExposureEstimate? {
+         val estimateStartedNs = SystemClock.elapsedRealtimeNanos()
++        val sourceBaselineGain27015 = if (calibrateSourceBaseline27015) DngBaselineExposure.exactGain(metadata.baselineExposure) else 1f
+         val resolvedDeviceLimits = deviceLimits?.takeIf(RawSceneExposureDeviceLimits::isValid)
+         val referenceSensitivityIso = resolvedDeviceLimits?.referenceSensitivityIso
+             ?: RawSceneExposureMath.DNG_REFERENCE_SENSITIVITY_ISO
+@@ -1639,7 +1643,7 @@ internal object RawSceneExposureEstimator {
+                     hdrRatio = fusion.finalHdrRatio,
+                     finalShortTetMs = fusion.finalShortTetMs,
+                     finalLongTetMs = fusion.finalLongTetMs,
+-                    finalShortGain = fusion.finalShortGain,
++                    finalShortGain = fusion.finalShortGain * sourceBaselineGain27015,
+                     safeUnderexposure = fastMomentsStats.safeUnderexposure,
+                     fractionPixelsClippedAtFinalShortTet =
+                         fractionPixelsClippedAtFinalShortTet,
+@@ -1666,6 +1670,8 @@ internal object RawSceneExposureEstimator {
+                     ) + (if (mergedRenderingSnr27011 != null)
+                         "renderLatitude27011 legacyGain=$legacyGain27011 requestedGain=$requestedGain27011 " +
+                             "candidateGain=$gain27011 mergedSnr=$mergedRenderingSnr27011 appliedGain=${fusion.finalShortGain}\n"
++                    else "") + (if (calibrateSourceBaseline27015)
++                        "sourceBaselineGain27015=$sourceBaselineGain27015 rawRelativeShortGain=${fusion.finalShortGain * sourceBaselineGain27015}\n"
+                     else ""),
+                 )
+             } catch (error: Throwable) {
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureMatcher.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureMatcher.kt
+index d0e297406c38aed94eaa1e453dd94b8af57fa112..9806f760ba0eccc105826448657c9fe7058934bd 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureMatcher.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureMatcher.kt
+@@ -24,10 +24,12 @@ internal object RawSceneExposureMatcher {
+         maxHdrRatio: Float = RawSceneExposureMath.FAST_MOMENTS_MAX_HDR_RATIO,
+         useLensSensitivity: Boolean = false,
+         mergedRenderingSnr27011: Float? = null,
++        calibrateSourceBaseline27015: Boolean = useLensSensitivity,
+     ): RawSceneExposureRequest {
+         val faceMeteringMask = portraitMask?.let(RawSceneExposureMath::prepareFaceMeteringMask)
+         return object : RawSceneExposureRequest {
+             override val useLensSensitivity: Boolean = useLensSensitivity
++            override val calibrateSourceBaseline27015: Boolean = calibrateSourceBaseline27015
+             override fun solve(frame: RawSceneLinearFrame): RawSceneExposureResult? {
+                 val result = RawSceneExposureEstimator.estimate(
+                     context = context.applicationContext,
+@@ -38,6 +40,7 @@ internal object RawSceneExposureMatcher {
+                     configuredMaxHdrRatio = maxHdrRatio,
+                     useLensSensitivity = useLensSensitivity,
+                     mergedRenderingSnr27011 = mergedRenderingSnr27011,
++                    calibrateSourceBaseline27015 = calibrateSourceBaseline27015,
+                 )
+                 if (result == null) {
+                     PLog.w(TAG, "RAW scene exposure unavailable; MGC AE result omitted")
+@@ -61,6 +64,7 @@ internal object RawSceneExposureMatcher {
+ 
+ internal fun interface RawSceneExposureRequest {
+     val useLensSensitivity: Boolean get() = false
++    val calibrateSourceBaseline27015: Boolean get() = false
+     fun solve(frame: RawSceneLinearFrame): RawSceneExposureResult?
+ }
+ 
+diff --git a/app/version.properties b/app/version.properties
+index ab55c174e50bfad95fbc6da56851fcec799df52e..ccf967dcf593094b20531b43bec9b3f938a66eb7 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727014
+-VERSION_BUILD=27014
++VERSION_NAME=0.9727015
++VERSION_BUILD=27015
