@@ -1,0 +1,292 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+index 3ad0dc6f2d63417b53ce3cecf27ea96e6cf11581..df2601ad10e4b2e9dcddf14929c24b3fbd7e7e2d 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+@@ -381,9 +381,9 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+                     transaction.saturation27005, naturalStrength27012)
+                 sdr = balanced27016.bitmap
+                 hdrBalance27016 = balanced27016.hdrBalance
+-                motion27010("NATURAL_TONE", "policy=27017_continuous_render midtoneBalance=$hdrBalance27016 guard=$naturalStrength27012 mergedSnr=${tuningSnr.denoise} " +
++                motion27010("NATURAL_TONE", "policy=27016_hdr_balance hdrBalance=$hdrBalance27016 guard=$naturalStrength27012 mergedSnr=${tuningSnr.denoise} " +
+                     "finalShortGain=${preparation.finalShortGain} toe=protected")
+-                stage("27017 continuous highlight and adaptive FP16 reference tone/color, saturation=${transaction.saturation27005}")
++                stage("27016 adaptive HDR balance on FP16 reference tone and color, saturation=${transaction.saturation27005}")
+                 motion27010("SDR_PRECISION", "input=RGBA_F16 output=ARGB_8888 quantization=final-only " +
+                     "mergedSnr=${tuningSnr.denoise} shadows=${transaction.shadows27001}")
+             } else {
+@@ -416,6 +416,7 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+                     sourceKind = SourceKind.RAW,
+                     confidence = 0.8f,
+                     preToneSdr27001 = preToneSdr27001,
++                    hdrBalance27016 = hdrBalance27016,
+                 ),
+                 HdrGainmapStrength.DEFAULT,
+             ) ?: error("Original JPEG/R gainmap unavailable")
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt
+index 07d8528056b6e66e9d4e51b211117b75c128aa7a..94506c99334ff113f77f80297c690db9f2fe3fa3 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26978CFinalOutput.kt
+@@ -172,12 +172,13 @@ internal object Iris26978CFinalOutput {
+         val confidence=support27013(.063f,.096f,p10)*support27013(.51f,.60f,p90)*
+             support27013(.665f,.715f,p95)
+         val wide=smooth27013(1.58f,2.65f,ratio)
+-        // 27017: this is a MIDTONE presentation weight only. Measure the broad
+-        // luminance span, not median darkness, bright-object area or identity.
+-        // Noise/exposure confidence limits lifting, never highlight protection.
+-        val p99=percentile(.99f)
+-        val span=maxOf(p95-p10, (p99-p10)*0.85f)
+-        val hdrBalance = strength * smooth27013(.28f,.55f,span)
++        // Bright-tail plus a dark body distinguishes backlit interiors from low-key
++        // scenes and isolated speculars. Preserve the previous reference profile elsewhere.
++        // The same measured scene weight owns SDR balance and HDR highlight restraint.
++        val brightFraction = hist.drop(153).sum().toFloat() / (96*96)
++        val hdrBalance = strength * smooth27013(.48f,.66f,p95) *
++            smooth27013(.32f,.50f,p95-p50) *
++            (1f-smooth27013(.26f,.40f,p50)) * smooth27013(.005f,.03f,brightFraction)
+         val weight=strength*confidence*(1f-hdrBalance)
+         if(weight<=0f && hdrBalance<=0f) return fallback("outside_reference_support p10=$p10 p50=$p50 p90=$p90 p95=$p95")
+         val target=FloatArray(256) { i ->
+@@ -196,7 +197,7 @@ internal object Iris26978CFinalOutput {
+         // Fail safely for unexpected input, never introduce a flattened dark toe.
+         if((1..255).any { target[it]<target[it-1] } || target.any { !it.isFinite() })
+             return TonePlan27013(base,base.copyOf(),0f,wide,"nonmonotone_reference hdrBalance27016=$hdrBalance",hdrBalance)
+-        return TonePlan27013(base,target,weight,wide,"p10=$p10 p50=$p50 p90=$p90 p95=$p95 ratio=$ratio wide=$wide weight=$weight hdrBalance27016=$hdrBalance p99=$p99 span=$span",hdrBalance)
++        return TonePlan27013(base,target,weight,wide,"p10=$p10 p50=$p50 p90=$p90 p95=$p95 ratio=$ratio wide=$wide weight=$weight hdrBalance27016=$hdrBalance brightFraction=$brightFraction",hdrBalance)
+     }
+ 
+     // 27002: exact seven-pair PCHIP preview transfer in linear-light Rec.709 luminance.
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+index 9782eca311a5f5aafaacc995c3820872340d2d09..2fe6408529c8382f0a26c75b57ed1df91ca3636c 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+@@ -189,7 +189,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 PLog.e(TAG, "GPU gainmap failed for ${source.sourceKind}", it)
+             }.getOrNull()
+         }
+-        PLog.d(TAG, "GPU gainmap build took ${elapsed}ms, source=${source.sourceKind}, lutTransfer=full_reference, gainPolicy=${if (source.preToneSdr27001 != null) "C27017_final_base_highlight_only" else "C26992_highlight_only"}, success=${result != null}")
++        PLog.d(TAG, "GPU gainmap build took ${elapsed}ms, source=${source.sourceKind}, lutTransfer=full_reference, gainPolicy=C26992_highlight_only, success=${result != null}")
+         result
+     }
+ 
+@@ -236,16 +236,23 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         val sdrTexture = uploadBitmapTexture(sdrUpload.bitmap)
+         val hdrTexture = uploadBitmapTexture(hdrUpload.bitmap)
+         val target = createRenderTarget(width, height)
++        var preToneTexture = 0
++        var preToneUpload: UploadBitmap? = null
+         try {
++            if (preTone != null) {
++                preToneUpload = prepareUploadBitmap(preTone)
++                preToneTexture = uploadBitmapTexture(checkNotNull(preToneUpload).bitmap)
++            }
+             renderRawLumaResidualPass(
+                 target = target,
+                 lutLuminanceGainTexture = lutLuminanceGainTexture,
+                 sdrTexture = sdrTexture,
+                 hdrTexture = hdrTexture,
+-                correctedPhotoBase = preTone != null,
++                preToneTexture = preToneTexture,
+                 minGainRatio = config.minGainRatio,
+                 maxGainRatio = config.maxGainRatio,
+                 strength = strength,
++                hdrBalance27016 = source.hdrBalance27016,
+             )
+             val gainmapBitmap = readAlphaBitmap(width, height) ?: return null
+             val gainmap = Gainmap(gainmapBitmap).apply {
+@@ -262,6 +269,8 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+             GLES30.glDeleteTextures(1, intArrayOf(lutLuminanceGainTexture), 0)
+             GLES30.glDeleteTextures(1, intArrayOf(sdrTexture), 0)
+             GLES30.glDeleteTextures(1, intArrayOf(hdrTexture), 0)
++            if (preToneTexture != 0) GLES30.glDeleteTextures(1, intArrayOf(preToneTexture), 0)
++            preToneUpload?.recycleIfTemporary()
+             target.release()
+             lutLuminanceGainUpload.recycleIfTemporary()
+             sdrUpload.recycleIfTemporary()
+@@ -274,11 +283,13 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         lutLuminanceGainTexture: Int,
+         sdrTexture: Int,
+         hdrTexture: Int,
+-        correctedPhotoBase: Boolean,
++        preToneTexture: Int,
+         minGainRatio: Float,
+         maxGainRatio: Float,
+         strength: Float,
++        hdrBalance27016: Float,
+     ) {
++        require(hdrBalance27016.isFinite() && hdrBalance27016 in 0f..1f)
+         GLES30.glUseProgram(rawLumaResidualProgram)
+         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebufferId)
+         GLES30.glViewport(0, 0, target.width, target.height)
+@@ -292,7 +303,10 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hdrTexture)
+         GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uHdrTexture"), 2)
+-        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uRetune27001"), if (correctedPhotoBase) 1 else 0)
++        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
++        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (preToneTexture != 0) preToneTexture else sdrTexture)
++        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uPreToneSdrTexture"), 3)
++        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uRetune27001"), if (preToneTexture != 0) 1 else 0)
+         GLES30.glUniform1f(
+             GLES30.glGetUniformLocation(rawLumaResidualProgram, "uMinGainRatio"),
+             minGainRatio,
+@@ -303,6 +317,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         )
+         GLES30.glUniform1f(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uOffset"), EPSILON)
+         GLES30.glUniform1f(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uStrength"), strength)
++        GLES30.glUniform1f(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uHdrBalance27016"), hdrBalance27016)
+         drawQuad(rawLumaResidualProgram)
+         checkGlError("renderRawLumaResidualPass")
+     }
+@@ -759,25 +774,18 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 vec3 delta=(rgb-vec3(lum))*scale;
+                 return limitChroma27005(outY,delta,1.0);
+             }
+-            // 27017: separate midtone exposure from white and color. No scene gate
+-            // for highlight endpoint or high-chroma protection; no spatial mask.
++            // One smooth scene-dependent luminance transfer. No spatial mask, independent
++            // channel clipping, or synthetic detail. Strictly positive slope even at full strength.
+             vec3 balanceHdr27016(vec3 rgb) {
++                if (uHdrBalance27016 <= 0.0) return rgb;
+                 const vec3 w=vec3(0.2126,0.7152,0.0722);
+                 float lum=dot(rgb,w);
+                 if (lum<=0.0) return rgb;
+                 float q=encodeTone(lum);
+-                float lift=0.050*smoothstep(0.10,0.30,q)*(1.0-smoothstep(0.42,0.78,q));
+-                float target=decodeTone(clamp(q+uHdrBalance27016*lift,0.0,1.0));
+-                vec3 encoded=vec3(encodeTone(rgb.r),encodeTone(rgb.g),encodeTone(rgb.b));
+-                float warmSpan=max(encoded.r-encoded.b,0.0);
+-                float warmHue=(encoded.g-encoded.b)/max(warmSpan,1e-6);
+-                float warm=smoothstep(0.10,0.30,warmHue)*(1.0-smoothstep(0.94,1.10,warmHue));
+-                float chroma=smoothstep(0.18,0.55,warmSpan)*smoothstep(0.12,0.35,q);
+-                float restraint=1.0-0.18*warm*chroma;
+-                // Only near-neutral, high-luma signals approach display white.
+-                // Retain true colored lights until their luminance reaches white.
+-                float whiteFade=smoothstep(0.90,1.0,q);
+-                return limitChroma27005(target,(rgb-vec3(lum))*(target/lum),restraint*(1.0-whiteFade));
++                float lift=0.065*smoothstep(0.045,0.23,q)*(1.0-smoothstep(0.32,0.67,q));
++                float roll=0.075*smoothstep(0.48,0.96,q);
++                float target=decodeTone(clamp(q+uHdrBalance27016*(lift-roll),0.0,1.0));
++                return limitChroma27005(target,(rgb-vec3(lum))*(target/lum),1.0);
+             }
+             void main() {
+                 ivec2 size=textureSize(uPhoto,0);
+@@ -825,7 +833,9 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+             uniform sampler2D uLutLuminanceGainTexture;
+             uniform sampler2D uSdrTexture;
+             uniform sampler2D uHdrTexture;
++            uniform highp sampler2D uPreToneSdrTexture;
+             uniform int uRetune27001;
++            uniform float uHdrBalance27016;
+             uniform float uMinGainRatio;
+             uniform float uMaxGainRatio;
+             uniform float uOffset;
+@@ -864,23 +874,43 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 // Continuous SDR and HDR knees keep shadows/midtones at unity
+                 // and avoid a hard gain boundary across gradual illumination.
+                 float excess = max(targetHdrLuma - 1.0, 0.0);
+-                float highlightWeight = smoothstep(0.40, 0.80, sdrLuma);
++                float originalSdrLuma = sdrLuma;
++                vec3 originalEncoded = vec3(0.0);
++                if (uRetune27001 != 0) {
++                    originalEncoded = clamp(texture(uPreToneSdrTexture, vTexCoord).rgb, 0.0, 1.0);
++                    originalSdrLuma = max(dot(srgbToLinear(originalEncoded), LINEAR_SRGB_LUMA), 0.0);
++                }
++                float highlightWeight = smoothstep(0.40, 0.80, originalSdrLuma);
+                 float headroomWeight = smoothstep(0.0, 0.50, excess);
+                 float normalizedStrength = clamp(uStrength, 0.25, 2.0);
+                 float capacity = uMaxGainRatio - 1.0;
+-                float weightedExcess = excess / (sdrLuma + uOffset) * normalizedStrength;
++                float weightedExcess = excess / (originalSdrLuma + uOffset) * normalizedStrength;
+                 float boundedBoost = capacity * weightedExcess /
+                     (capacity * (1.0 + normalizedStrength) + weightedExcess);
+                 float strengthRatio = 1.0 + highlightWeight * headroomWeight * boundedBoost;
+                 if (uRetune27001 != 0) {
+-                    // 27017: calculate genuine incremental HDR light against the
+-                    // final SDR raster. Monotonic in both SDR luminance and donor HDR
+-                    // headroom; no scene-wide restraint, extra highlight pop or old
+-                    // shoulder-vs-center gain inversion. Keep the existing ratio ceiling.
+-                    float finalHighlight = smoothstep(0.40, 0.80, sdrLuma);
+-                    float excessGain = capacity * excess * normalizedStrength /
+-                        (capacity * (1.0 + normalizedStrength) + excess * normalizedStrength);
+-                    strengthRatio = 1.0 + finalHighlight * headroomWeight * excessGain;
++                    // Preserve the original incremental linear-light highlight pop,
++                    // not the old SDR brightness; keep the existing advertised HDR ceiling.
++                    float retainedHeadroom = (strengthRatio - 1.0) * (originalSdrLuma + uOffset);
++                    // 27002: the measured solar gain-map shoulder can be brighter in gain
++                    // than its center. Reduce only the extreme, nearly neutral shoulder's
++                    // incremental HDR light; keep the actual peak, SDR base, ordinary
++                    // highlights and chromatic detail. No spatial masks or blur.
++                    float colorSpread = max(max(originalEncoded.r, originalEncoded.g), originalEncoded.b)
++                        - min(min(originalEncoded.r, originalEncoded.g), originalEncoded.b);
++                    float extremeHeadroom = smoothstep(1.25, 3.0, excess);
++                    float shoulder = 1.0 - smoothstep(0.72, 0.96, originalSdrLuma);
++                    float neutralEvidence = 1.0 - smoothstep(0.10, 0.32, colorSpread);
++                    retainedHeadroom *= 1.0 - 0.15 * extremeHeadroom * shoulder * neutralEvidence;
++                    // 27005 Photo only: boost genuine highlight headroom, not SDR contrast.
++                    // Smooth gate on the exact new SDR base; preserve SDR-only pixels at unity.
++                    float newHighlight=smoothstep(0.40,0.80,sdrLuma);
++                    float hdrPop=1.0+0.22*newHighlight*smoothstep(0.10,1.0,excess)*(1.0-extremeHeadroom);
++                    // Reduce the additional highlight contrast in measured backlit scenes.
++                    // Do not invent headroom or change the SDR base, gain metadata or black floor.
++                    float restraint=1.0-0.30*uHdrBalance27016*smoothstep(0.40,0.80,originalSdrLuma);
++                    retainedHeadroom *= mix(hdrPop,1.0,uHdrBalance27016)*restraint;
++                    strengthRatio = min(uMaxGainRatio, 1.0 + retainedHeadroom / (sdrLuma + uOffset));
+                 }
+                 float gainEv = log2(strengthRatio);
+                 float minGainEv = log2(uMinGainRatio);
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/AdobeCurveToneAlgorithm.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/AdobeCurveToneAlgorithm.kt
+index 3769145dabbfed139fadec800e0f01f0f1563571..6b25f8208b46b954eb54d568ae337d45b11dae94 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/AdobeCurveToneAlgorithm.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/AdobeCurveToneAlgorithm.kt
+@@ -82,13 +82,10 @@ internal object AdobeCurveToneShader {
+             float y = dot(color, w);
+             if (y <= 0.0) return vec3(0.0);
+             float yp = y;
+-            // 27017: finite white endpoint rather than asymptotic grey ceiling.
+-            // Unit slope at the knee and zero slope at the upper white boundary.
+-            if (y > 0.96) {
+-                float t = clamp((y - 0.96) / 0.08, 0.0, 1.0);
+-                yp = 0.96 + 0.04 * t * (2.0 - t);
++            if (y > 0.95) {
++                float d = y - 0.95;
++                yp = 0.95 + 0.05 * d / (0.05 + d);
+             }
+-            if (yp >= 1.0) return vec3(1.0);
+             vec3 delta = (color - vec3(y)) * (yp / y);
+             float extent = max(max(delta.r, max(delta.g, delta.b)) / max(1.0 - yp, 1e-6),
+                 -min(delta.r, min(delta.g, delta.b)) / max(yp, 1e-6));
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSrgbPass.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSrgbPass.kt
+index c20503acf37f2a20f0e876f82e2ca6ca52ab3111..8d7b369f8fb573a4cfe7da80cea52bf2ef67990b 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSrgbPass.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSrgbPass.kt
+@@ -74,16 +74,11 @@ internal class RawSrgbPass(
+                 float y = dot(color, weights);
+                 if (y <= 0.0) return vec3(0.0);
+                 float yp = y;
+-                // 27017: the Adobe shoulder has already mapped scene highlights.
+-                // Do not compress them a second time toward an asymptotic grey.
+-                // Match unit slope at the knee and smoothly join real SDR white.
+-                if (y >= 1.0) return vec3(1.0);
+-                if (y > 0.90) {
+-                    float t = (y - 0.90) / 0.10;
+-                    yp = 0.90 + 0.10 * (t + t*t*(1.0-t));
++                if (y > 0.92) {
++                    float d = y - 0.92;
++                    yp = 0.92 + 0.08 * d / (0.08 + d);
+                 }
+                 vec3 delta = (color - vec3(y)) * (yp / y);
+-                delta *= 1.0 - smoothstep(0.86, 1.0, y);
+                 float upper = max(max(delta.r, delta.g), delta.b);
+                 float lower = -min(min(delta.r, delta.g), delta.b);
+                 float extent = max(upper / max(1.0 - yp, 0.000001), lower / max(yp, 0.000001));
+diff --git a/app/version.properties b/app/version.properties
+index 66e51a8df178b633d5632af47621a4ca03accd9b..0a333bd2244082b45d57d9d6e4304811f1ed7a9e 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727017
+-VERSION_BUILD=27017
++VERSION_NAME=0.9727016
++VERSION_BUILD=27016
