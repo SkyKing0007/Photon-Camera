@@ -1,0 +1,6 @@
+# Photon 27022 — Adaptive auxiliary fusion reliability
+Upload CONTENTS of stages 1, 2, 3 in order to experimental-clean-photon-rebuild. Trigger last. No source push or APK supplied.
+
+Prepared for Actions only; exact successful 27021 authority and all digests in authority JSON. 7 modified, 0 added/deleted, 2719 protected.
+
+Fix GL_RGBA8 accounting (4 bytes/pixel). Gain admission uses actual measured NORMAL quad signal ranges and calibrated all-phase variance, including headroom; final local per-tap and sharpness guards unchanged. Only auxiliary capture requests may lock physical reference focus where Camera2 advertises support; strict physical result validation remains. SHORT global statistic evaluates independently measured noise-corrected reference structure, retaining 65% on informative cells and counting hard motion vetoes. Local motion (15 RAW-pixel), variation, photometric and clipping checks remain. Clipped context requires textured corroboration. No claim of exact ArkCam parity or guaranteed acceptance on device. Focus fallback is unchanged if unsupported. Preserve NORMAL, preview, rendering, native/vendor and all other modes. Actual JPEG publication, device fusion quality and cross-device compatibility require testing.
