@@ -1,0 +1,396 @@
+package com.hinnka.mycamera.processor.experimentc.original129.processor
+
+/** Mixed-exposure Sabre shader candidates. The NORMAL shader is not rewritten.
+ * These programs require a separate role-specific accumulator, native per-frame
+ * calibration and an independently admitted alignment. Bound only by the C Photo Sabre route.
+ * The combination stays in reference-exposure calculation-white RGB; only the
+ * explicit range encoder may reduce that domain before integer Resolve. */
+internal object Iris27020SabreAuxiliaryShaders {
+    private fun replaceOnce(text: String, old: String, new: String): String {
+        check(text.indexOf(old) >= 0 && text.indexOf(old) == text.lastIndexOf(old)) {
+            "27020 Sabre donor RBF anchor differs"
+        }
+        return text.replace(old, new)
+    }
+
+    data class Admission27021(val observed:Int,val inliers:Int,val textured:Int,val quality:Double,val sharpnessRamp:Float,val accepted:Boolean)
+    fun assess27021(scores:FloatArray,gridW:Int,gridH:Int,isShort:Boolean,ratio:Float):Admission27021 {
+        require(gridW>0 && gridH>0 && scores.size==gridW*gridH*4)
+        var observed=0; var inliers=0; var textured=0
+        var refEnergy=0.0; var auxEnergy=0.0
+        for (i in scores.indices step 4) {
+            if (!scores[i+1].isFinite() || scores[i+1] < .5f) continue
+            observed++
+            if (scores[i]>=.65f && scores[i].isFinite()) {
+                inliers++
+                if (isShort) {
+                    if (scores[i+2]*ratio>=.002f) textured++
+                } else if(scores[i+2].isFinite() && scores[i+3].isFinite() && scores[i+2]>0f) {
+                    textured++
+                    refEnergy+=scores[i+2].toDouble();auxEnergy+=scores[i+3].toDouble()
+                }
+            }
+        }
+        // ArkCam-inspired role-specific policy, not a transplanted homography score.
+        // GAIN sharpness is RMS noise-corrected matched RAW gradient amplitude.
+        // No global fraction threshold for GAIN; every output region still requires local evidence.
+        val quality=if(refEnergy>0.0) kotlin.math.sqrt((auxEnergy/refEnergy).coerceAtLeast(0.0)) else 0.0
+        val t=((quality-.70)/.20).coerceIn(0.0,1.0)
+        val sharpnessRamp=(t*t*(3.0-2.0*t)).toFloat()
+        val sufficientTexture=textured>=maxOf(4,gridW*gridH/100)
+        val accepted = observed>=maxOf(8,gridW*gridH/12) && sufficientTexture &&
+            (if(isShort) inliers>=.65f*observed else quality.isFinite() && quality>=.35)
+        return Admission27021(observed,inliers,textured,quality,sharpnessRamp,accepted)
+    }
+
+    // Same 3x3 RBF stencil, subpixel flow and CFA mapping as 27019. Reject
+    // individual saturated sensor codes BEFORE applying reference exposure gains.
+    val gather: String = GlesMgcRawSabreShaders.merge.let { original ->
+        var text = replaceOnce(original, "uniform vec4 uBlackLevelsTimesGains;", """
+            uniform vec4 uBlackLevelsTimesGains;
+            uniform vec4 uNativeClipStart;
+            uniform vec4 uNativeClipEnd;
+            uniform vec4 uReferenceShot;
+            uniform vec4 uReferenceRead;
+            uniform vec4 uAuxShot;
+            uniform vec4 uAuxRead;
+            uniform int uAuxRole; // 1 = short, 2 = same-shutter higher gain
+            uniform float uAuxSharpnessRamp;
+        """.trimIndent())
+        text = replaceOnce(text, "void sampleNeighborhoodRbf(", """
+            float confidenceForTap(float rawCode, float gain, float blackTerm,
+                                   float clipStart, float clipEnd,
+                                   float referenceShot, float referenceRead,
+                                   float auxiliaryShot, float auxiliaryRead) {
+                if (rawCode >= clipEnd || clipEnd <= clipStart) return 0.0;
+                float x = max(rawCode * gain + blackTerm, 0.0);
+                float vr = referenceShot * x + referenceRead;
+                float va = auxiliaryShot * x + auxiliaryRead;
+                if (vr <= 0.0 || va <= 0.0 || isnan(vr) || isnan(va) || isinf(vr) || isinf(va)) return 0.0;
+                if (uAuxRole == 2 && va >= 0.9 * vr) return 0.0;
+                float gainWeight=min(vr/va,4.0);
+                if(uAuxRole==2) gainWeight=1.0+clamp(uAuxSharpnessRamp,0.0,1.0)*(min(pow(vr/va,0.85),4.0)-1.0);
+                return (1.0 - smoothstep(clipStart, clipEnd, rawCode)) * gainWeight;
+            }
+
+            void sampleNeighborhoodRbf(
+        """.trimIndent())
+        text = replaceOnce(text, "vec4 intensities = vec4(", """
+            vec4 clipStart = swizzleForType(uNativeClipStart, type);
+            vec4 clipEnd = swizzleForType(uNativeClipEnd, type);
+            vec4 refShot = swizzleForType(uReferenceShot, type);
+            vec4 refRead = swizzleForType(uReferenceRead, type);
+            vec4 auxShot = swizzleForType(uAuxShot, type);
+            vec4 auxRead = swizzleForType(uAuxRead, type);
+            for (int i = 0; i < 4; ++i) {
+                cornerWeights[i] *= confidenceForTap(value1[i], reorderedGains.r, reorderedBlack.r,
+                    clipStart.r, clipEnd.r, refShot.r, refRead.r, auxShot.r, auxRead.r);
+            }
+            for (int i = 0; i < 2; ++i) {
+                upDownWeights[i] *= confidenceForTap(value2[i], reorderedGains.g, reorderedBlack.g,
+                    clipStart.g, clipEnd.g, refShot.g, refRead.g, auxShot.g, auxRead.g);
+                leftRightWeights[i] *= confidenceForTap(value3[i], reorderedGains.b, reorderedBlack.b,
+                    clipStart.b, clipEnd.b, refShot.b, refRead.b, auxShot.b, auxRead.b);
+            }
+            weights[1][1] *= confidenceForTap(bayerValue[1][1], reorderedGains.a, reorderedBlack.a,
+                clipStart.a, clipEnd.a, refShot.a, refRead.a, auxShot.a, auxRead.a);
+            vec4 intensities = vec4(
+        """.trimIndent())
+        text
+    }
+
+    /** All three groups contain weighted sums, not already clipped RGB. A common
+     * RGB blend factor avoids competing channel ownership. A clipped NORMAL is
+     * excluded only where a short group has corroborating all-channel support.
+     * Alignment validity is an explicit input, not inferred from exposure or ISO. */
+    val combine = """
+        #version 300 es
+        precision highp float;
+        precision highp int;
+        precision highp sampler2D;
+        uniform sampler2D uNormalColor;
+        uniform sampler2D uNormalGb;
+        uniform sampler2D uShadowColor;
+        uniform sampler2D uShadowGb;
+        uniform sampler2D uShortColor;
+        uniform sampler2D uShortGb;
+        uniform sampler2D uReferenceExtracted;
+        uniform sampler2D uCoverage;
+        uniform vec4 uPhaseBlack;
+        uniform float uWhite;
+        uniform int uCfaPattern;
+        uniform vec3 uCameraDomain; // undo calculation WB for sensor-domain evidence
+        uniform float uAlphaScale;
+        uniform float uAlphaBias;
+        uniform bool uHasShadow;
+        uniform bool uHasShort;
+        layout(location=0) out vec4 oColor;
+        layout(location=1) out vec4 oEvidence;
+        vec3 weights(vec4 color, vec2 gb) { return vec3(color.a, gb); }
+        float low(vec3 x) { return min(x.x, min(x.y,x.z)); }
+        float high(vec3 x) { return max(x.x, max(x.y,x.z)); }
+        vec3 groupMean(vec4 color, vec3 w) { return color.rgb / max(w, vec3(1.0e-7)); }
+        bool finiteRgb(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
+        vec4 canonical(vec4 p) {
+            if(uCfaPattern==0) return p;
+            if(uCfaPattern==1) return p.yxwz;
+            if(uCfaPattern==2) return p.zwxy;
+            return p.wzyx;
+        }
+        void main() {
+            ivec2 p=ivec2(gl_FragCoord.xy);
+            vec4 n=texelFetch(uNormalColor,p,0);
+            vec3 nw=weights(n,texelFetch(uNormalGb,p,0).rg);
+            vec3 base=groupMean(n,nw);
+            vec2 uv=gl_FragCoord.xy/vec2(textureSize(uNormalColor,0));
+            float coverage=texture(uCoverage,uv).r*uAlphaScale+uAlphaBias;
+            vec4 phase=texelFetch(uReferenceExtracted,p/2,0);
+            vec4 ref=canonical(clamp((phase-uPhaseBlack)/max(vec4(uWhite)-uPhaseBlack,vec4(1.0)),0.0,1.0));
+            float refPeak=max(max(ref.x,ref.y),max(ref.z,ref.w));
+            float shadowAlpha=0.0;
+            float shortAlpha=0.0;
+            // Shadow contribution is confined to genuine low sensor-domain
+            // signal, not merely a low display luminance after HDRNet.
+            if(uHasShadow && refPeak < 0.0625 && high(base*uCameraDomain)<0.0625) {
+                vec4 a=texelFetch(uShadowColor,p,0);
+                vec3 aw=weights(a,texelFetch(uShadowGb,p,0).rg);
+                if(low(aw)>1.0e-5) {
+                    vec3 mean=groupMean(a,aw);
+                    if(finiteRgb(mean) && high(mean*uCameraDomain)<0.0625) {
+                        vec3 fraction=aw/max(aw+nw,vec3(1.0e-7));
+                        shadowAlpha=low(fraction)*(1.0-smoothstep(0.03125,0.0625,refPeak));
+                        base=mix(base,mean,shadowAlpha);
+                    }
+                }
+            }
+            if(uHasShort && refPeak>0.90) {
+                vec4 a=texelFetch(uShortColor,p,0);
+                vec3 aw=weights(a,texelFetch(uShortGb,p,0).rg);
+                if(low(aw)>1.0e-5) {
+                    vec3 mean=groupMean(a,aw);
+                    vec3 sensor=mean*uCameraDomain;
+                    // Each saturated reference phase must be consistent with
+                    // the shorter observation. Never turn a clipped highlight
+                    // into a falsely dark hole or accept a lone color channel.
+                    bool consistent=(ref.x<0.98||sensor.r>=0.95)&&
+                        (max(ref.y,ref.z)<0.98||sensor.g>=0.95)&&
+                        (ref.w<0.98||sensor.b>=0.95);
+                    if(finiteRgb(mean)&&consistent&&low(sensor)>=-0.01) {
+                        shortAlpha=smoothstep(0.90,0.98,refPeak);
+                        base=mix(base,mean,shortAlpha);
+                    }
+                }
+            }
+            // Deliberately no [0,1] clamp. A true short observation at 4x
+            // reference radiance must remain 4x here, including color ratios.
+            oColor=vec4(base,coverage);
+            oEvidence=vec4(shadowAlpha,shortAlpha,refPeak,1.0);
+        }
+    """.trimIndent()
+
+    /** The existing Spatial HDR contract uses scale=1/shortRatio with
+     * baselineExposureEv=log2(shortRatio). Do not apply this scale in live AE.
+     * Range encoding is separate so admission can inspect unscaled headroom. */
+    val encodeRange = """
+        #version 300 es
+        precision highp float;
+        precision highp sampler2D;
+        uniform sampler2D uSource;
+        uniform float uNormalizationScale;
+        layout(location=0) out vec4 oColor;
+        void main() {
+            vec4 x=texelFetch(uSource,ivec2(gl_FragCoord.xy),0);
+            oColor=vec4(x.rgb*uNormalizationScale,x.a);
+        }
+    """.trimIndent()
+
+    /** Censored RAW matching on the donor LK field, not a second alignment solver.
+     * Match only mutually unclipped phases. A nearby clipped highlight can use
+     * the same field only if unclipped context corroborates the displacement.
+     * R=confidence, G=observable support. Small fixed grid keeps readback bounded. */
+    val alignmentEvidence = """
+        #version 300 es
+        precision highp float;
+        precision highp int;
+        precision highp sampler2D;
+        uniform sampler2D uReference;
+        uniform sampler2D uAlternate;
+        uniform sampler2D uFlow;
+        uniform ivec2 uRawSize;
+        uniform ivec2 uGridSize;
+        uniform vec4 uFlowScaleOffset;
+        uniform int uCfaPattern;
+        uniform vec4 uRefBlack;
+        uniform vec4 uAltBlack;
+        uniform float uWhite;
+        uniform float uExposureScale;
+        uniform bool uShort;
+        uniform vec4 uReferenceShot;
+        uniform vec4 uReferenceRead;
+        uniform vec4 uAuxShot;
+        uniform vec4 uAuxRead;
+        layout(location=0) out vec4 oEvidence;
+        vec4 canonical(vec4 x) {
+            if(uCfaPattern==0)return x;
+            if(uCfaPattern==1)return x.yxwz;
+            if(uCfaPattern==2)return x.zwxy;
+            return x.wzyx;
+        }
+        vec4 normAt(sampler2D img,ivec2 p,vec4 black) {
+            return (canonical(texelFetch(img,p,0))-black)/max(vec4(uWhite)-black,vec4(1.0));
+        }
+        void main(){
+            vec2 uv=gl_FragCoord.xy/vec2(uGridSize);
+            vec4 f=texture(uFlow,uv*uFlowScaleOffset.xy+uFlowScaleOffset.zw);
+            vec2 displacement=f.xy*vec2(uRawSize);
+            float speed=length(displacement);
+            if(any(isnan(f))||any(isinf(f))||any(greaterThanEqual(abs(f.xy),vec2(1.0)))||(uShort&&speed>15.0)||f.z*float(max(uRawSize.x,uRawSize.y))>5.0){oEvidence=vec4(0,1,0,1);return;}
+            ivec2 q=textureSize(uReference,0);float good=0.0,total=0.0,textureSpan=0.0;
+            vec4 centerRef=vec4(0),centerAlt=vec4(0),centerVr=vec4(0),centerVa=vec4(0),centerValid=vec4(0);
+            float refEnergy=0.0,altEnergy=0.0;
+            // Five sparse Bayer-quad locations with same-phase comparison.
+            // Bilinear alternate samples use four physically valid taps only.
+            for(int i=0;i<5;i++){
+                ivec2 off=i==0?ivec2(0):i==1?ivec2(-2,0):i==2?ivec2(2,0):i==3?ivec2(0,-2):ivec2(0,2);
+                ivec2 p=ivec2(uv*vec2(q))+off;
+                vec2 pos=vec2(p)+f.xy*vec2(q);ivec2 a=ivec2(floor(pos));vec2 t=fract(pos);
+                if(any(lessThan(p,ivec2(0)))||any(greaterThanEqual(p,q))||any(lessThan(a,ivec2(0)))||any(greaterThanEqual(a+1,q)))continue;
+                vec4 ref=normAt(uReference,p,uRefBlack);
+                vec4 a0=normAt(uAlternate,a,uAltBlack),a1=normAt(uAlternate,a+ivec2(1,0),uAltBlack);
+                vec4 a2=normAt(uAlternate,a+ivec2(0,1),uAltBlack),a3=normAt(uAlternate,a+1,uAltBlack);
+                vec4 alt=mix(mix(a0,a1,t.x),mix(a2,a3,t.x),t.y)*uExposureScale;
+                vec4 peak=max(max(a0,a1),max(a2,a3));
+                for(int c=0;c<4;c++){
+                    if(ref[c]>.95||peak[c]>.95||ref[c]<0.001||alt[c]<0.0)continue;
+                    float signal=max(ref[c],0.0);
+                    float vr=max(uReferenceShot[c]*signal+uReferenceRead[c],1.0e-10);
+                    // Reference-domain variance of the four independent interpolated sensor taps.
+                    vec4 k=vec4((1.0-t.x)*(1.0-t.y),t.x*(1.0-t.y),(1.0-t.x)*t.y,t.x*t.y);
+                    vec4 nativeSamples=vec4(a0[c],a1[c],a2[c],a3[c])*uExposureScale;
+                    float va=max(dot(k*k,uAuxShot[c]*max(nativeSamples,vec4(0))+uAuxRead[c]),1.0e-10);
+                    // Retain the legacy SHORT acceptance statistic; calibrated interpolated variance
+                    // is used by the new GAIN path only.
+                    float v=uShort?max((uReferenceShot[c]+uAuxShot[c])*signal+uReferenceRead[c]+uAuxRead[c],1.0e-10):vr+va;
+                    float tol=4.0*sqrt(v)+0.035*signal+0.001;
+                    float match=1.0-smoothstep(tol,2.0*tol,abs(alt[c]-ref[c]));
+                    total+=1.0;good+=match;
+                    if(!uShort){
+                        if(i==0){centerRef[c]=ref[c];centerAlt[c]=alt[c];centerVr[c]=vr;centerVa[c]=va;centerValid[c]=match;}
+                        else if(min(centerValid[c],match)>=0.65){
+                            float dr=ref[c]-centerRef[c],da=alt[c]-centerAlt[c];
+                            float nr=vr+centerVr[c],na=va+centerVa[c];
+                            // Ref and alternate use exactly the same matched structure. A noise-only
+                            // region cannot claim texture. Keep signed alternate residual so noise
+                            // cannot be promoted to detail by positive-only accumulation.
+                            if(dr*dr>nr){refEnergy+=dr*dr-nr;altEnergy+=da*da-na;}
+                        }
+                    }
+                    textureSpan=max(textureSpan,abs(a0[c]-a1[c])+abs(a0[c]-a2[c]));
+                }
+            }
+            float observable=total>=4.0?1.0:0.0;
+            // Extremely dark/fully clipped support cannot invent reliable matching.
+            float confidence=observable*(good/max(total,1.0));
+            // GAIN uses the otherwise spare channels for measured gradient energies.
+            // 256x scale prevents loss of low-signal precision in the existing RGBA16F texture.
+            oEvidence=uShort?vec4(confidence,observable,clamp(textureSpan,0.0,1.0),1.0):
+                vec4(confidence,observable,refEnergy*256.0,altEnergy*256.0);
+        }
+    """.trimIndent()
+
+    /** Produce an ordinary reference-domain NORMAL+gain scene and a separately
+     * encoded short candidate. Preserve full 27019 Resolve precision in the
+     * shadows: never divide its input by the highlight ratio. */
+    val dualScene: String = combine.let { original ->
+        var text=replaceOnce(original, "uniform bool uHasShort;", "uniform bool uHasShort;\n        uniform float uNormalizationScale;")
+        text=replaceOnce(text, "layout(location=1) out vec4 oEvidence;", "layout(location=1) out vec4 oEvidence;\n        layout(location=2) out vec4 oShortScene;")
+        text=replaceOnce(text, "if(uHasShort && refPeak>0.90) {", "vec3 shortScene=base;\n            if(uHasShort && refPeak>0.90) {")
+        text=replaceOnce(text, "base=mix(base,mean,shortAlpha);", "shortScene=mean;")
+        replaceOnce(text,"oEvidence=vec4(shadowAlpha,shortAlpha,refPeak,1.0);", "oEvidence=vec4(shadowAlpha,shortAlpha,refPeak,1.0);\n            oShortScene=vec4(shortScene*uNormalizationScale,coverage);")
+    }
+
+    /** Resolve operates in its existing virtual RGGB coordinate system. Align
+     * evidence with that exact source offset before combining resolved RGB.
+     * Both inputs are camera RGB; output is an encoded half-float carrier.
+     * Reject a clipped candidate rather than replacing highlights with a dark hole. */
+    val finishHdr = """
+        #version 300 es
+        precision highp float;
+        precision highp int;
+        precision highp usampler2D;
+        precision highp sampler2D;
+        uniform usampler2D uNormalResolved;
+        uniform usampler2D uShortResolved;
+        uniform sampler2D uEvidence;
+        uniform ivec2 uRedSite;
+        uniform float uNormalizationScale;
+        layout(location=0) out vec4 oColor;
+        void main(){
+            ivec2 p=ivec2(gl_FragCoord.xy);
+            ivec2 q=clamp(p+uRedSite,ivec2(0),textureSize(uEvidence,0)-1);
+            vec3 n=vec3(texelFetch(uNormalResolved,p,0).rgb)*(uNormalizationScale/65535.0);
+            vec3 h=vec3(texelFetch(uShortResolved,p,0).rgb)*(1.0/65535.0);
+            float a=texelFetch(uEvidence,q,0).g;
+            // Blend whole RGB, not independent per-channel decisions.
+            // Protect against a false dark or saturated candidate after Resolve.
+            float np=max(n.r,max(n.g,n.b));float hp=max(h.r,max(h.g,h.b));
+            if(hp<0.90*np||hp>=0.9999)a=0.0;
+            oColor=vec4(mix(n,h,a),1.0);
+        }
+    """.trimIndent()
+
+    val finalEvidence27021: String = finishHdr.let { original ->
+        var text=replaceOnce(original,"uniform float uNormalizationScale;","uniform float uNormalizationScale;\n        uniform ivec2 uGridSize;")
+        text=replaceOnce(text,"ivec2 p=ivec2(gl_FragCoord.xy);","ivec2 p=ivec2(gl_FragCoord.xy/vec2(uGridSize)*vec2(textureSize(uNormalResolved,0)));")
+        replaceOnce(text,"oColor=vec4(mix(n,h,a),1.0);","oColor=vec4(a,0,0,1);")
+    }
+
+    val evidenceProbe = """
+        #version 300 es
+        precision highp float;
+        precision highp int;
+        precision highp sampler2D;
+        uniform sampler2D uEvidence;
+        uniform ivec2 uGridSize;
+        layout(location=0) out vec4 oEvidence;
+        void main(){oEvidence=texture(uEvidence,gl_FragCoord.xy/vec2(uGridSize));}
+    """.trimIndent()
+
+    val corroborate = """
+        #version 300 es
+        precision highp float;
+        precision highp int;
+        precision highp sampler2D;
+        uniform sampler2D uEvidence;
+        uniform sampler2D uFlow;
+        uniform vec4 uFlowScaleOffset;
+        uniform ivec2 uRawSize;
+        uniform bool uShort;
+        layout(location=0) out vec4 oWeight;
+        void main(){
+            ivec2 p=ivec2(gl_FragCoord.xy),size=textureSize(uEvidence,0);
+            vec2 uv=gl_FragCoord.xy/vec2(size);
+            vec4 e=texelFetch(uEvidence,p,0);
+            vec4 f=texture(uFlow,uv*uFlowScaleOffset.xy+uFlowScaleOffset.zw);
+            float w=0.0;
+            if(!any(isnan(f))&&!any(isinf(f))&&all(lessThan(abs(f.xy),vec2(1.0)))&&(!uShort||length(f.xy*vec2(uRawSize))<=15.0)&&f.z*float(max(uRawSize.x,uRawSize.y))<=5.0){
+                if(e.g>=0.5)w=smoothstep(0.65,0.95,e.r);
+                else if(uShort){
+                    float good=0.0,bad=0.0;
+                    // Nearby, mutually observable samples on the same displacement field.
+                    for(int k=0;k<8;k++){
+                        ivec2 delta=k==0?ivec2(2,0):k==1?ivec2(-2,0):k==2?ivec2(0,2):k==3?ivec2(0,-2):k==4?ivec2(4,4):k==5?ivec2(-4,4):k==6?ivec2(4,-4):ivec2(-4,-4);
+                        ivec2 q=p+delta;if(any(lessThan(q,ivec2(0)))||any(greaterThanEqual(q,size)))continue;
+                        vec4 x=texelFetch(uEvidence,q,0);if(x.g<0.5)continue;
+                        vec2 qUv=(vec2(q)+0.5)/vec2(size);
+                        vec2 qFlow=texture(uFlow,qUv*uFlowScaleOffset.xy+uFlowScaleOffset.zw).xy;
+                        if(x.r>=0.85&&length((qFlow-f.xy)*vec2(uRawSize))<=1.5)good+=1.0;else bad+=1.0;
+                    }
+                    if(good>=3.0&&bad==0.0)w=0.5;
+                }
+            }
+            oWeight=vec4(w,0,0,1);
+        }
+    """.trimIndent()
+
+}
