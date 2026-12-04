@@ -1,0 +1,103 @@
+package com.hinnka.mycamera.processor.experimentc.original129.processor
+
+import kotlin.math.*
+
+/** Matched, same-CFA flat-patch calibration. Do not fit exposure error as a pedestal.
+ * An invalid fit leaves the optional group unmodified; no correction is invented. */
+internal object Iris27023RawCalibration {
+    data class Estimate(val offset: FloatArray, val shot: FloatArray, val read: FloatArray, val empiricalRead: BooleanArray)
+    private data class Row(val x: Double, val y: Double, val vr: Double, val va: Double)
+    private data class Line(val slope: Double, val intercept: Double, val seSlope: Double, val seIntercept: Double)
+    private fun median(v: List<Double>): Double = v.sorted().let { (it[(it.size-1)/2]+it[it.size/2])*0.5 }
+    private fun line(x: List<Double>, y: List<Double>): Line? {
+        if(x.size<8 || x.size!=y.size)return null
+        var w=DoubleArray(x.size){1.0}
+        var s=0.0;var b=0.0
+        repeat(6){
+            val sw=w.sum();if(sw<=0)return null
+            val mx=x.indices.sumOf{w[it]*x[it]}/sw;val my=x.indices.sumOf{w[it]*y[it]}/sw
+            val xx=x.indices.sumOf{w[it]*(x[it]-mx).pow(2)}
+            if(xx<=1e-20)return null
+            s=x.indices.sumOf{w[it]*(x[it]-mx)*(y[it]-my)}/xx;b=my-s*mx
+            val r=x.indices.map{y[it]-s*x[it]-b};val mid=median(r)
+            val scale=1.4826*median(r.map{abs(it-mid)})+1e-12
+            w=DoubleArray(x.size){min(1.0,2.5*scale/max(abs(r[it]),1e-12))}
+        }
+        val sw=w.sum();val mx=x.indices.sumOf{w[it]*x[it]}/sw
+        val xx=x.indices.sumOf{w[it]*(x[it]-mx).pow(2)}
+        val variance=x.indices.sumOf{w[it]*(y[it]-s*x[it]-b).pow(2)}/max(1.0,sw-2.0)
+        if(xx<=1e-20)return null
+        return Line(s,b,sqrt(variance/xx),sqrt(variance*(1.0/sw+mx*mx/xx)))
+    }
+    fun estimate(samples: FloatArray, ratio: Float, refShot: FloatArray, refRead: FloatArray,
+                 auxShot: FloatArray, auxRead: FloatArray): Estimate? {
+        if(!ratio.isFinite()||ratio<=0f||ratio>=1f||samples.size%16!=0)return null
+        val offsets=FloatArray(4);val shots=FloatArray(4);val reads=FloatArray(4);val measuredRead=BooleanArray(4)
+        for(c in 0..3){
+            val rows=ArrayList<Row>()
+            for(i in c*4 until samples.size step 16){
+                val x=samples[i].toDouble();val y=samples[i+1].toDouble();val vr=samples[i+2].toDouble();val va=samples[i+3].toDouble()
+                if(!listOf(x,y,vr,va).all{it.isFinite()} || vr<=0 || va<=0 || x<=5*sqrt(vr/64) || y<=5*sqrt(va/64) || x>=.05 || y>=.9)continue
+                // Reject structured patches using both supplied models, conservatively allow moderate model error.
+                if(vr>4*(refShot[c]*x+refRead[c])||va>4*(auxShot[c]*y+auxRead[c]))continue
+                rows.add(Row(x,y,vr,va))
+            }
+            if(rows.size<96)return null
+            rows.sortBy{it.x}
+            val bins=rows.chunked(rows.size/12).filter{it.size>=8}
+            val x=ArrayList<Double>();val delta=ArrayList<Double>();val signal=ArrayList<Double>();val variance=ArrayList<Double>()
+            for(bin in bins){
+                val d=bin.map{ratio*it.y-it.x};val mid=median(d);val mad=1.4826*median(d.map{abs(it-mid)})
+                val good=bin.filter{abs(ratio*it.y-it.x-mid)<=3.5*max(mad,sqrt((it.vr+ratio*ratio*it.va)/64))}
+                if(good.size<8 || good.size<.75*bin.size)continue
+                x.add(good.map{it.x}.average());delta.add(good.map{ratio*it.y-it.x}.average())
+                signal.add(good.map{it.y}.average());variance.add(good.map{it.va}.average())
+            }
+            if(x.size<8||x.last()-x.first()<8*sqrt(median(rows.map{it.vr})/64))return null
+            val fit=line(x,delta)?:return null
+            if(abs(fit.slope)>max(3*fit.seSlope,.005) || fit.seSlope>.005)return null
+            val offset=fit.intercept/ratio
+            // Calibration uncertainty must be smaller than single-sample shadow noise.
+            if(!offset.isFinite()||fit.seIntercept/ratio>sqrt(median(rows.map{it.va}))/4)return null
+            val noise=line(signal.map{it-offset},variance)?:return null
+            if(noise.slope<=0 || noise.seSlope>noise.slope*.5)return null
+            // In the shot-dominated regime the read intercept is not identifiable.
+            // Retain the validated sensor read term, rather than accepting a noisy
+            // intercept (or discarding an independently measured pedestal).
+            measuredRead[c]=noise.intercept>0 && noise.seIntercept<=noise.intercept*.5
+            if(!measuredRead[c] && (!auxRead[c].isFinite() || auxRead[c]<=0f))return null
+            offsets[c]=offset.toFloat();shots[c]=noise.slope.toFloat()
+            reads[c]=if(measuredRead[c])noise.intercept.toFloat() else auxRead[c]
+        }
+        return Estimate(offsets,shots,reads,measuredRead)
+    }
+    /** Four output texels per patch, one for each canonical phase. No interpolated
+     * noise samples. 8x8 CFA quads on a coherent, bounded flow field. */
+    val patchMoments = """
+        #version 300 es
+        precision highp float; precision highp int; precision highp sampler2D;
+        uniform sampler2D uReference; uniform sampler2D uAlternate; uniform sampler2D uFlow;
+        uniform vec4 uFlowScaleOffset; uniform ivec2 uGridSize; uniform int uCfaPattern;
+        uniform vec4 uRefBlack; uniform vec4 uAltBlack; uniform float uWhite;
+        layout(location=0) out vec4 oMoments;
+        vec4 canon(vec4 v){if(uCfaPattern==1)return v.yxwz;if(uCfaPattern==2)return v.zwxy;if(uCfaPattern==3)return v.wzyx;return v;}
+        void main(){
+            ivec2 px=ivec2(gl_FragCoord.xy);int c=px.x%4;
+            vec2 uv=(vec2(px.x/4,px.y)+0.5)/vec2(uGridSize);
+            ivec2 size=textureSize(uReference,0);ivec2 p=ivec2(uv*vec2(size))-4;
+            vec4 flow=texture(uFlow,uv*uFlowScaleOffset.xy+uFlowScaleOffset.zw);
+            oMoments=vec4(0);
+            if(any(isnan(flow))||any(isinf(flow))||any(greaterThanEqual(abs(flow.xy),vec2(1)))||flow.z*float(max(size.x,size.y))*2.0>5.0)return;
+            ivec2 a=p+ivec2(round(flow.xy*vec2(size)));
+            if(any(lessThan(p,ivec2(0)))||any(lessThan(a,ivec2(0)))||any(greaterThanEqual(p+7,size))||any(greaterThanEqual(a+7,size)))return;
+            float mr=0.0,ma=0.0,rr=0.0,aa=0.0;int n=0;
+            for(int y=0;y<8;y++)for(int x=0;x<8;x++){
+                ivec2 d=ivec2(x,y);vec4 r=canon(texelFetch(uReference,p+d,0));vec4 h=canon(texelFetch(uAlternate,a+d,0));
+                float v=(r[c]-uRefBlack[c])/max(uWhite-uRefBlack[c],1.0);float z=(h[c]-uAltBlack[c])/max(uWhite-uAltBlack[c],1.0);
+                if(v>.95||z>.95)return;
+                n++;float dr=v-mr,da=z-ma;mr+=dr/float(n);ma+=da/float(n);rr+=dr*(v-mr);aa+=da*(z-ma);
+            }
+            oMoments=vec4(mr,ma,rr/63.0,aa/63.0);
+        }
+    """.trimIndent()
+}

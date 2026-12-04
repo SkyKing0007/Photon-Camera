@@ -1,0 +1,54 @@
+package com.hinnka.mycamera.processor.experimentc.original129.raw
+
+import android.opengl.GLES30
+import android.opengl.GLES31
+
+/** C Photo-only experimental capture-private RGB carrier; not a persistent DNG representation. */
+internal object Iris27023AuxiliaryLateResolve {
+    val shader = """
+        #version 300 es
+        precision highp float; precision highp int; precision highp sampler2D;
+        uniform sampler2D uNormalFiltered; uniform sampler2D uShortLayer;
+        uniform float uNormalizationScale; layout(location=0) out uvec4 oColor;
+        void main(){ivec2 p=ivec2(gl_FragCoord.xy);
+        vec3 n=texelFetch(uNormalFiltered,p,0).rgb;
+        vec4 h=texelFetch(uShortLayer,p,0);
+        vec4 v=clamp(vec4(mix(n*uNormalizationScale,h.rgb,clamp(h.a,0.,1.)),1.),0.,1.);
+        uint rg=packHalf2x16(v.rg),ba=packHalf2x16(v.ba);
+        oColor=uvec4(rg&65535u,rg>>16,ba&65535u,ba>>16);}
+    """.trimIndent()
+    fun render(quad: RawFullscreenQuad, normal: Int, shortLayer: Int, target: Int, width: Int, height: Int, scale: Float) {
+        require(normal != 0 && shortLayer != 0 && target != 0 && normal != target && shortLayer != target && scale.isFinite() && scale > 0f && scale < 1f)
+        val program=quad.createProgram(shader,"27023 auxiliary late resolve")
+        check(program!=0)
+        var framebuffer=0
+        try {
+            GLES31.glMemoryBarrier(GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT or GLES31.GL_FRAMEBUFFER_BARRIER_BIT or GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+            framebuffer=MgcGlesSurfaces.framebuffer("27023 late resolve",target)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER,framebuffer)
+            GLES30.glViewport(0,0,width,height)
+            GLES30.glDisable(GLES30.GL_BLEND)
+            GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+            GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+            GLES30.glUseProgram(program)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D,normal)
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(program,"uNormalFiltered"),0)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D,shortLayer)
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(program,"uShortLayer"),1)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(program,"uNormalizationScale"),scale)
+            quad.draw(program)
+            GLES31.glMemoryBarrier(GLES31.GL_FRAMEBUFFER_BARRIER_BIT or GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+            val error=GLES30.glGetError()
+            check(error==GLES30.GL_NO_ERROR) { "27023 late resolve failed 0x${error.toString(16)}" }
+        } finally {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER,0)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1);GLES30.glBindTexture(GLES30.GL_TEXTURE_2D,0)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);GLES30.glBindTexture(GLES30.GL_TEXTURE_2D,0)
+            GLES30.glUseProgram(0)
+            MgcGlesSurfaces.deleteFramebuffers(framebuffer)
+            GLES30.glDeleteProgram(program)
+        }
+    }
+}
