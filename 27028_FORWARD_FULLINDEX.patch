@@ -1,0 +1,963 @@
+diff --git a/app/src/main/cpp/dngCreator.cpp b/app/src/main/cpp/dngCreator.cpp
+index 473cfb7df023ab951c9a513d56c3fe3d32eee0a8..7aaa14e0648ca23d7c4a136767889c7b35994a27 100644
+--- a/app/src/main/cpp/dngCreator.cpp
++++ b/app/src/main/cpp/dngCreator.cpp
+@@ -11,6 +11,7 @@
+ #include <cstdint>
+ #include <ctime>
+ #include <cstdio>
++#include <new>
+ #include <dlfcn.h>
+ #include <sys/types.h>
+ #define TINY_DNG_WRITER_IMPLEMENTATION
+@@ -1524,3 +1525,80 @@ JNIEXPORT void JNICALL Java_com_particlesdevs_photoncamera_processing_DngCreator
+         }
+     }
+ }
++
++
++// 27028 opt-in diagnostic archive; independent of the existing DNG ZIP writer.
++namespace {
++struct Iris27028Archive {
++    void* lib = nullptr;
++    struct archive* a = nullptr;
++#define IRIS_ARCHIVE_FN(name) decltype(&archive_##name) name = nullptr;
++    IRIS_ARCHIVE_FN(write_new) IRIS_ARCHIVE_FN(write_set_format_pax_restricted)
++    IRIS_ARCHIVE_FN(write_add_filter_zstd) IRIS_ARCHIVE_FN(write_set_filter_option)
++    IRIS_ARCHIVE_FN(write_open_filename) IRIS_ARCHIVE_FN(write_header)
++    IRIS_ARCHIVE_FN(write_data) IRIS_ARCHIVE_FN(write_finish_entry)
++    IRIS_ARCHIVE_FN(write_close) IRIS_ARCHIVE_FN(write_free)
++    IRIS_ARCHIVE_FN(entry_new) IRIS_ARCHIVE_FN(entry_free)
++    IRIS_ARCHIVE_FN(entry_set_pathname) IRIS_ARCHIVE_FN(entry_set_size)
++    IRIS_ARCHIVE_FN(entry_set_filetype) IRIS_ARCHIVE_FN(entry_set_perm)
++#undef IRIS_ARCHIVE_FN
++    bool start(const char* path) {
++        lib = dlopen("libarchive-jni.so", RTLD_NOW | RTLD_LOCAL);
++        if (!lib) return false;
++#define IRIS_ARCHIVE_LOAD(name) name = reinterpret_cast<decltype(name)>(dlsym(lib, "archive_" #name)); if (!name) return false;
++        IRIS_ARCHIVE_LOAD(write_new) IRIS_ARCHIVE_LOAD(write_set_format_pax_restricted)
++        IRIS_ARCHIVE_LOAD(write_add_filter_zstd) IRIS_ARCHIVE_LOAD(write_set_filter_option)
++        IRIS_ARCHIVE_LOAD(write_open_filename) IRIS_ARCHIVE_LOAD(write_header)
++        IRIS_ARCHIVE_LOAD(write_data) IRIS_ARCHIVE_LOAD(write_finish_entry)
++        IRIS_ARCHIVE_LOAD(write_close) IRIS_ARCHIVE_LOAD(write_free)
++        IRIS_ARCHIVE_LOAD(entry_new) IRIS_ARCHIVE_LOAD(entry_free)
++        IRIS_ARCHIVE_LOAD(entry_set_pathname) IRIS_ARCHIVE_LOAD(entry_set_size)
++        IRIS_ARCHIVE_LOAD(entry_set_filetype) IRIS_ARCHIVE_LOAD(entry_set_perm)
++#undef IRIS_ARCHIVE_LOAD
++        a = write_new();
++        return a && write_set_format_pax_restricted(a) == ARCHIVE_OK &&
++            write_add_filter_zstd(a) == ARCHIVE_OK &&
++            write_set_filter_option(a,"zstd","compression-level","15") == ARCHIVE_OK &&
++            write_open_filename(a,path) == ARCHIVE_OK;
++    }
++    ~Iris27028Archive() { if(a) write_free(a); if(lib) dlclose(lib); }
++};
++}
++#define IRIS_DIAG_JNI(name) Java_com_hinnka_mycamera_processor_experimentc_original129_raw_Iris27028ArchiveNative_##name
++extern "C" JNIEXPORT jlong JNICALL IRIS_DIAG_JNI(open)(JNIEnv* env,jobject,jstring path) {
++    auto* state = new (std::nothrow) Iris27028Archive();
++    if (!state) return 0;
++    const char* p=env->GetStringUTFChars(path,nullptr);
++    bool ok=p && state->start(p);
++    if(p) env->ReleaseStringUTFChars(path,p);
++    if(!ok){delete state; return 0;}
++    return reinterpret_cast<jlong>(state);
++}
++extern "C" JNIEXPORT jboolean JNICALL IRIS_DIAG_JNI(begin)(JNIEnv* env,jobject,jlong h,jstring name,jlong size) {
++    auto* s=reinterpret_cast<Iris27028Archive*>(h);
++    if(!s || size<0) return JNI_FALSE;
++    auto* entry=s->entry_new();
++    if(!entry)return JNI_FALSE;
++    const char* n=env->GetStringUTFChars(name,nullptr);
++    if(!n){s->entry_free(entry);return JNI_FALSE;}
++    s->entry_set_pathname(entry,n); s->entry_set_size(entry,size);
++    s->entry_set_filetype(entry,AE_IFREG);s->entry_set_perm(entry,0600);
++    int rc=s->write_header(s->a,entry);
++    env->ReleaseStringUTFChars(name,n);s->entry_free(entry);
++    return rc==ARCHIVE_OK;
++}
++extern "C" JNIEXPORT jboolean JNICALL IRIS_DIAG_JNI(write)(JNIEnv* env,jobject,jlong h,jobject buf,jint count) {
++    auto* s=reinterpret_cast<Iris27028Archive*>(h);
++    auto* p=static_cast<unsigned char*>(env->GetDirectBufferAddress(buf));
++    if(!s || !p || count<0 || env->GetDirectBufferCapacity(buf)<count)return JNI_FALSE;
++    size_t left=count; while(left){auto n=s->write_data(s->a,p,left);if(n<=0 || static_cast<size_t>(n)>left)return JNI_FALSE;left-=n;p+=n;}
++    return JNI_TRUE;
++}
++extern "C" JNIEXPORT jboolean JNICALL IRIS_DIAG_JNI(end)(JNIEnv*,jobject,jlong h) {
++    auto* s=reinterpret_cast<Iris27028Archive*>(h);return s && s->write_finish_entry(s->a)==ARCHIVE_OK;
++}
++extern "C" JNIEXPORT jboolean JNICALL IRIS_DIAG_JNI(close)(JNIEnv*,jobject,jlong h) {
++    auto* s=reinterpret_cast<Iris27028Archive*>(h);if(!s)return JNI_FALSE;
++    int rc=s->write_close(s->a);delete s;return rc==ARCHIVE_OK;
++}
++#undef IRIS_DIAG_JNI
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+index e483770b65ff924457fe6e260d3945e6da1e52f3..c9e90a910ef2496b284ce83f8f5f0dc488ee7db0 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+@@ -48,6 +48,8 @@ import com.hinnka.mycamera.processor.experimentc.original129.utils.LargeDirectBu
+ import com.hinnka.mycamera.processor.experimentc.original129.utils.RawProcessor
+ import com.hinnka.mycamera.processor.experimentc.original129.utils.SuperResolutionDngWriter
+ import com.particlesdevs.photoncamera.processing.experimentc.Iris26975CDonorMediaStorePublisher
++import com.hinnka.mycamera.processor.experimentc.original129.raw.Iris27024StageDump
++import kotlin.coroutines.EmptyCoroutineContext
+ import kotlinx.coroutines.runBlocking
+ import java.io.File
+ 
+@@ -65,12 +67,23 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+         frames: List<RawStackFrame>,
+         proSabre1x: Iris26975CProSabre1xSelection,
+         stillLive: () -> Boolean,
+-    ): Uri? = runBlocking {
++    ): Uri? {
++        Iris27024StageDump.captureStarted()
++        val dump=if(!transaction.shutter.night) Iris27024StageDump.open(context) else null
++        try { return runBlocking(dump?.coroutineContext() ?: EmptyCoroutineContext) {
+         transaction.validate()
+         require(frames.size == proSabre1x.normalFrameCount && frames.size in 2..30)
+         val burst = transaction.rawBurst
+         val reference = burst.reference
+         val rawFrame = reference.metadata
++        if(dump!=null) {
++            dump.text("capture_identity","lens=${burst.physicalCameraId} reference=${burst.referenceTimestampNs} aux=${burst.auxiliaryAudit27021}")
++            for((i,f) in (burst.frames+burst.auxiliaryFrames27020).withIndex()) {
++                val m=f.metadata;val n=m.copyCanonicalNoiseForAudit()
++                dump.buffer("raw_${i}_${m.frameNumber}",f.raw16(),"RAW16 ${f.rawWidth}x${f.rawHeight} native endian packed; sensor=${f.sensorWidth}x${f.sensorHeight} crop=${f.cropLeft},${f.cropTop}")
++                dump.text("raw_${i}_metadata","timestamp=${m.sensorTimestampNs} frame=${m.frameNumber} role=${f.auxiliaryRole27020 ?: "NORMAL"} exposureNs=${m.exposureTimeNs} iso=${m.sensitivityIso} cfa=${m.cfaPattern} white=${m.sensorWhiteLevel} black=${m.copyCanonicalBlackForAudit().contentToString()} wb=${m.copyCanonicalWbForAudit().contentToString()} shot=${n.first.contentToString()} read=${n.second.contentToString()} focus=${m.focusDistanceDiopters} lensState=${m.lensState} rollingShutterNs=${m.rollingShutterSkewNs} minIso=${m.minimumSensitivityIso} maxAnalogIso=${m.maximumAnalogSensitivityIso}")
++            }
++        }
+         val output = transaction.output
+         val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+         val characteristics = cameraManager.getCameraCharacteristics(burst.physicalCameraId)
+@@ -111,6 +124,13 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+         val noiseSelection: RawNoiseProfileSelection =
+             RawNoiseProfileManager(context).resolveSelection(null, captureMetadata)
+         val metadata = captureMetadata.withNoiseProfileSelection(noiseSelection)
++        if(dump!=null){
++            dump.floats("camera_matrix",metadata.colorCorrectionMatrix)
++            dump.floats("camera_white",metadata.cameraWhite)
++            dump.floats("camera2_transform",metadata.camera2ColorCorrectionTransform)
++            dump.floats("lens_shading",metadata.lensShadingMap,"float32 LE ${metadata.lensShadingMapWidth}x${metadata.lensShadingMapHeight} RGGB")
++            dump.floats("lens_shading_grid",metadata.lensShadingMapGrid)
++        }
+         val sensorSizeGroup27019 = if (photo1291) PhotonSensorSizeGroup.forCapture(
+             metadata.sensorPhysicalWidthMm, metadata.sensorPhysicalHeightMm,
+         ) else null
+@@ -199,6 +219,13 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+             motion27010("SABRE", "merged=${merged.mergedFrameCount} requested=${frames.size} " +
+                 "width=${merged.width} height=${merged.height} snr=${merged.mgcDenoiseTuningSnr} " +
+                 "auxShort=${merged.auxShortCount27020} auxGain=${merged.auxGainCount27020} rangeEv=${merged.baselineExposureEv}")
++            if(dump!=null){
++                dump.text("merge_result","merged=${merged.mergedFrameCount} snr=${merged.mgcDenoiseTuningSnr} sharpenSnr=${merged.mgcSharpenTuningSnr} short=${merged.auxShortCount27020} gain=${merged.auxGainCount27020} audit=${merged.auxAudit27021}")
++                dump.floats("merged_read_noise",merged.mgcDenoiseReadNoise)
++                dump.floats("merged_shot_noise",merged.mgcDenoiseShotNoise)
++                dump.floats("merged_noise_correlation",merged.mgcDenoiseCorrelation)
++                merged.sharpenSupport27027?.let{support->dump.floats("sharpen_support",support.values(),"float32 LE ${support.width}x${support.height} source=${support.sourceWidth}x${support.sourceHeight}")}
++            }
+             stage("Sabre merge")
+             check(merged.width == physicalCrop.width && merged.height == physicalCrop.height) {
+                 "Original Pro Sabre must preserve native physical 1x RAW dimensions"
+@@ -400,8 +427,9 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+                 width = merged.width, height = merged.height,
+                 rowStride = rowSamples * Short.SIZE_BYTES,
+                 samplesPerPixel = 3, gpuLinearRgbSource = denoisedSource,
+-                metadata = if (transaction.donorGeometry.jpegGeometry27003 !== transaction.donorGeometry.geometry)
+-                    renderMetadata.copy(defaultCrop = Rect(transaction.donorGeometry.jpegCrop27003)) else renderMetadata,
++                metadata = (if (transaction.donorGeometry.jpegGeometry27003 !== transaction.donorGeometry.geometry)
++                    renderMetadata.copy(defaultCrop = Rect(transaction.donorGeometry.jpegCrop27003)) else renderMetadata)
++                    .copy(sdrPgtmGuard27028 = photo1291 && preparation.hdrRatio != null),
+                 aspectRatio = null, cropRegion = null,
+                 rotation = output.rotationDegrees,
+                 sharpeningValue = Iris26975COriginalDonorEngine.DEFAULT_SHARPENING.let {
+@@ -435,6 +463,8 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+             sdr = rendered.sdrBitmap
+             hdr = rendered.hdrReferenceBitmap
+             val originalSdr = checkNotNull(sdr)
++            dump?.bitmap("renderer_sdr",originalSdr)
++            if(dump!=null)hdr?.let{dump.bitmap("renderer_hdr_reference",it)}
+             if (photo1291) {
+                 // Keep the donor's encoded-sRGB half-float raster and its aligned HDR reference.
+                 // Do not round shadow colors to bytes before the final reference rendering.
+@@ -488,6 +518,12 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+                 HdrGainmapStrength.DEFAULT,
+             ) ?: error("Original JPEG/R gainmap unavailable")
+             gainmapContents = gainmap.gainmap.gainmapContents
++            if(dump!=null){
++                dump.bitmap("aligned_hdr_reference",hdrBitmap)
++                dump.bitmap("gainmap_before_watermark",checkNotNull(gainmapContents))
++                val g=gainmap.gainmap
++                dump.text("gainmap_metadata","ratioMin=${g.ratioMin.contentToString()} ratioMax=${g.ratioMax.contentToString()} gamma=${g.gamma.contentToString()} epsilonSdr=${g.epsilonSdr.contentToString()} epsilonHdr=${g.epsilonHdr.contentToString()} displayFull=${g.displayRatioForFullHdr} displayTransition=${g.minDisplayRatioForHdrTransition}")
++            }
+             check(!checkNotNull(gainmapContents).isRecycled &&
+                 checkNotNull(gainmapContents).width == checkNotNull(neutralLookLuma).bitmap.width &&
+                 checkNotNull(gainmapContents).height == checkNotNull(neutralLookLuma).bitmap.height) {
+@@ -517,6 +553,8 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+                 imageHeight = checkNotNull(sdr).height,
+                 captureTime = transaction.shutterTimeMillis,
+             )
++            dump?.bitmap("exact_pre_jpeg_sdr",checkNotNull(sdr))
++            dump?.bitmap("final_gainmap",gainmap.gainmap.gainmapContents)
+             check(Jpeg444ExportEncoder.write(
+                 checkNotNull(sdr), temporary,
+                 Iris26975COriginalDonorEngine.DEFAULT_JPEG_QUALITY,
+@@ -533,7 +571,10 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+             Iris26975CDonorMediaStorePublisher.publish(
+                 context, temporary, transaction.displayName,
+                 transaction.shutterTimeMillis, 0,
+-            ) { stillLive() }.also { stage("MediaStore publication") }
++            ) { stillLive() }.also { published ->
++                stage("MediaStore publication")
++                if(published!=null && dump!=null){dump.file("final_jpeg_r.jpg",temporary);dump.finish()}
++            }
+         } finally {
+             if (capturePreview !== originalPreview) capturePreview.recycle()
+             temporary.delete()
+@@ -557,6 +598,7 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+                 fused.fusedBayerBuffer = null
+             }
+         }
++        } } finally { dump?.discardUnlessQueued(); Iris27024StageDump.captureEnded() }
+     }
+ 
+     private fun normalizeRawHdrReferenceForGainmap(
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+index ca9a824748fee6cb356362bb5840f58a83bec441..fe19c78c4b5543024e3377207f4507618dd83a57 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+@@ -1,5 +1,6 @@
+ package com.hinnka.mycamera.processor.experimentc.original129.processor
+ 
++import com.hinnka.mycamera.processor.experimentc.original129.raw.Iris27024StageDump
+ import android.graphics.ImageFormat
+ import android.graphics.Rect
+ import android.opengl.EGL14
+@@ -2357,6 +2358,13 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                     GLES30.GL_LINEAR,
+                 )
+                 renderDilation(reverseWeight, frameWeight)
++                Iris27024StageDump.current()?.let { dump ->
++                    textureSpecs[flow.texture]?.let { spec -> dump.capture("normal_${index}_flow",flow.texture,spec.width,spec.height) }
++                    dump.text("normal_${index}_flow_transform","scale=${flow.scaleX},${flow.scaleY} offset=${flow.offsetX},${flow.offsetY} frame=${frame.frameNumber} exposureScale=$exposureScale")
++                    dump.capture("normal_${index}_reverse_weight",reverseWeight,extractedWidth,extractedHeight,GLES30.GL_RED,GLES30.GL_UNSIGNED_BYTE,1)
++                    dump.capture("normal_${index}_pixel_difference",pixelDifference,extractedWidth,extractedHeight,GLES30.GL_RED,GLES30.GL_UNSIGNED_BYTE,1)
++                    dump.capture("normal_${index}_merge_weight",frameWeight,coverageWidth,coverageHeight,GLES30.GL_RED,GLES30.GL_UNSIGNED_BYTE,1)
++                }
+                 renderSabreCoverage(
+                     frameWeight,
+                     accumulatedCoverage,
+@@ -2519,6 +2527,13 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                         uniform2i(auxProbeProgram,"uGridSize",gridW,gridH)
+                         draw(auxProbeProgram,gridW,gridH,intArrayOf(global))
+                         val scores = readRgba32f(global,gridW,gridH,"27020 optional alignment evidence")
++                        Iris27024StageDump.current()?.let { dump ->
++                            textureSpecs[flow.texture]?.let{spec->dump.capture("aux_${auxIndex}_flow",flow.texture,spec.width,spec.height)}
++                            dump.text("aux_${auxIndex}_flow_transform","scale=${flow.scaleX},${flow.scaleY} offset=${flow.offsetX},${flow.offsetY} role=${frame.role} ratio=$ratio")
++                            if(reverse27023!=null)textureSpecs[reverse27023.texture]?.let{spec->dump.capture("aux_${auxIndex}_reverse_flow",reverse27023.texture,spec.width,spec.height)}
++                            dump.capture("aux_${auxIndex}_support",support,localW,localH)
++                            dump.floats("aux_${auxIndex}_scores",scores,"float32 LE ${gridW}x${gridH} RGBA")
++                        }
+                         val admission=Iris27020SabreAuxiliaryShaders.assess27021(scores,gridW,gridH,isShort,ratio,localShort27023=isShort)
+                         val (observed,inliers,textured,quality,sharpnessRamp,accepted)=admission
+                         val decision="index=$auxIndex role=${frame.role} ratio=$ratio actualSs=${frame.exposureTimeNs} actualIso=${frame.sensitivityIso} observed=$observed inliers=$inliers textured=$textured rawSharpness=$quality sharpnessRamp=$sharpnessRamp shortStructuralObserved=${admission.shortStructuralObserved} shortStructuralInliers=${admission.shortStructuralInliers} shortMotionVeto=${admission.shortMotionVeto} accepted=$accepted"
+@@ -2539,6 +2554,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                         uniform2i(activeCorroborate27023,"uRawSize",width,height)
+                         uniform1i(activeCorroborate27023,"uShort",if(isShort)1 else 0)
+                         draw(activeCorroborate27023,localW,localH,intArrayOf(localWeight))
++                        Iris27024StageDump.current()?.capture("aux_${auxIndex}_accepted_weight",localWeight,localW,localH,GLES30.GL_RED,GLES30.GL_UNSIGNED_BYTE,1)
+                         renderSabreMerge(currentExtracted,flow,currentCovariance,localWeight,calibration,group[0],group[1],
+                             extractedWidth,extractedHeight,true,gatherProgram,if(isShort) 1 else 2,refActual,sharpnessRamp,
+                             if(isShort)null else gainSupport27024,if(isShort)null else noiseFrame27024(calibration,null,ratio))
+@@ -2577,6 +2593,12 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                     uniform1i(combineProgram,"uHasShort",if(hasShort)1 else 0)
+                     if(hasShort) uniform1f(combineProgram,"uNormalizationScale",rangeScale27020)
+                     draw(combineProgram,width,height,if(hasShort)intArrayOf(scene27020,evidence27020,shortScene27020)else intArrayOf(scene27020,evidence27020))
++                    Iris27024StageDump.current()?.let{dump->
++                        dump.capture("aux_evidence",evidence27020,width,height,GLES30.GL_RGBA,GLES30.GL_UNSIGNED_BYTE,4)
++                        if(shortScene27020!=0)dump.capture("short_scene",shortScene27020,width,height)
++                        dump.capture("normal_gain_scene",scene27020,width,height)
++                        dump.text("aux_range","shortScale=$rangeScale27020")
++                    }
+                     val counts=auxCoverage27023(evidence27020)
+                     if(counts[0]==0L)gainCount27020=0
+                     if(counts[1]==0L){shortCount27020=0;rangeScale27020=1f;shortScene27020=0}
+@@ -2606,6 +2628,10 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                     referenceCalibration.blackLevels,frames.size,0,noiseSeed27024)?.model?:Iris27024NoiseSupport.conservative(noiseFrames,noiseSeed27024)
+             }
+             PLog.i(SABRE_TAG,"27024 propagated NoiseModel read=${mergedNoiseModel.read.contentToString()} shot=${mergedNoiseModel.shot.contentToString()}")
++            Iris27024StageDump.current()?.let{dump->
++                dump.capture("normal_coverage",accumulatedCoverage,coverageWidth,coverageHeight,GLES30.GL_RED,GLES30.GL_UNSIGNED_BYTE,1)
++                dump.text("normal_coverage_scale","accumulatedWeightScale=$accumulatedWeightScale frames=${frames.size}")
++            }
+             if(scene27020==accumulatedColor) renderSabreDehomogenize(
+                 accumulatedColor,
+                 accumulatedWeightsGb,
+@@ -3082,6 +3108,10 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+             draw(program,normal.w,normal.h,targets)
+             val read=readRgba32f(targets[0],normal.w,normal.h,"27024 variance read")
+             val shot=readRgba32f(targets[1],normal.w,normal.h,"27024 variance shot")
++            Iris27024StageDump.current()?.let{dump->
++                dump.floats("local_noise_read",read,"float32 LE ${normal.w}x${normal.h} RGBA")
++                dump.floats("local_noise_shot",shot,"float32 LE ${normal.w}x${normal.h} RGBA")
++            }
+             Iris27024NoiseSupport.summarize(read,shot,seed)?.also{
+                 normal.sharpenSupport27027 = if (gainCount == 0 || useGain) Iris27027SharpenSupport.fromMeasured(
+                     normal.w, normal.h, width, height, read, shot, it.model.read[1], it.model.shot[1]) else null
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngPhotonProfileGainTableAlgorithm.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngPhotonProfileGainTableAlgorithm.kt
+index c67a958138721ab321bf3349b548615885c81181..a435e369d292d409f59e41b0fff4b377a6013a37 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngPhotonProfileGainTableAlgorithm.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngPhotonProfileGainTableAlgorithm.kt
+@@ -1393,6 +1393,7 @@ internal class DngPhotonProfileGainTableAlgorithm {
+         val streamingRawUploader: StreamingRawUploader? = null,
+         val releaseStreamingRawTexture: () -> Unit = {},
+         val halfBits27023: Boolean = false,
++        val subjectRecoveryEv27028: Float = 0f,
+     )
+ 
+     data class Output(
+@@ -1751,12 +1752,23 @@ internal class DngPhotonProfileGainTableAlgorithm {
+                     candidate(ev)?.evaluation
+                 } ?: return null
+             } else null
+-            val inputExposureEv = restoredInputExposureEv ?: exposureMatch?.exposureEv ?: 0f
++            val matchedEv27028 = exposureMatch?.exposureEv ?: 0f
++            val inputExposureEv = restoredInputExposureEv ?: Iris27028SdrPolicy.preserveSubjectExposure(
++                matchedEv27028, input.subjectRecoveryEv27028)
++            if (inputExposureEv != matchedEv27028 && restoredInputExposureEv == null) {
++                PLog.i(TAG, "IRIS_27028_SUBJECT_MATCH matchedEv=$matchedEv27028 chosenEv=$inputExposureEv " +
++                    "budget=${input.subjectRecoveryEv27028}")
++            }
+             val selected = candidate(inputExposureEv) ?: return null
+             val plan = selected.plan
+             val modelInput = selected.modelInput
+             val coefficients = selected.coefficients
+             val evaluation = selected.evaluation
++            Iris27024StageDump.current()?.let { dump ->
++                dump.floats("hdrnet_model_input",modelInput)
++                dump.floats("hdrnet_coefficients",coefficients)
++                dump.text("hdrnet_exposure","matchedEv=$matchedEv27028 selectedEv=$inputExposureEv recoveryBudget=${input.subjectRecoveryEv27028} plan=$plan")
++            }
+             val exposureSource = when {
+                 restoredInputExposureEv != null -> "PERSISTED_INPUT_EXPOSURE"
+                 exposureMatch?.matchedReference == false -> "UNUSABLE_REFERENCE"
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngProfileGainTableMap.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngProfileGainTableMap.kt
+index 8863d55764c302184c8f018c459592c44ce010ba..737b1dd0ad3ae827540a7dbbebf5e325f106ed68 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngProfileGainTableMap.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngProfileGainTableMap.kt
+@@ -47,6 +47,16 @@ data class DngProfileGainTableMap(
+             )
+     }
+ 
++    internal val sdrMonotonic27028: DngProfileGainTableMap by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
++        if (!isValid || gamma != 1f) this else {
++            val corrected = Iris27028SdrPolicy.monotonicGainRows(gains, mapPointsN)
++            if (corrected == null) this else {
++                PLog.i("Iris27028Sdr", "SDR PGTM monotonic guard applied, N=$mapPointsN rows=${mapPointsV*mapPointsH}")
++                copy(gains = corrected)
++            }
++        }
++    }
++
+     /**
+      * Preserves the map's source-linear lookup coordinate when TotalBaselineExposure changes.
+      *
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
+index f8066df0ceb1a9de30be8b291a887ac5f2db4381..639139d22f502fe3a04d99856ca13d4a8e5cd9f7 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
+@@ -1,110 +1,161 @@
+ package com.hinnka.mycamera.processor.experimentc.original129.raw
+ 
+ import android.content.Context
+-import android.net.Uri
++import android.graphics.Bitmap
+ import android.opengl.EGL14
+ import android.opengl.GLES30
++import android.os.Process
+ import com.hinnka.mycamera.processor.experimentc.original129.utils.DngCaptureDiagnostics
+ import com.hinnka.mycamera.processor.experimentc.original129.utils.PLog
+ import com.particlesdevs.photoncamera.app.PhotonCamera
+ import com.particlesdevs.photoncamera.settings.SettingsManager
+ import com.particlesdevs.photoncamera.util.SimpleStorageHelper
++import kotlinx.coroutines.asContextElement
++import java.io.File
++import java.io.OutputStream
+ import java.nio.ByteBuffer
+ import java.nio.ByteOrder
+ import java.util.UUID
+-import java.util.zip.Deflater
+-import java.util.zip.ZipEntry
+-import java.util.zip.ZipOutputStream
++import java.util.concurrent.Executors
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicInteger
++import kotlin.coroutines.CoroutineContext
+ 
+-/** Opt-in exact native-resolution intermediate RGB, no gamma/tone/8-bit conversion.
+- * Bounded stripes, capture-private stream, no storage or GPU work when disabled.
+- * Diagnostic IO/unsupported read format cannot change the saved photograph. */
++/** One opt-in capture-private, lossless archive. Stage bytes are collected before their owners
++ * release them; expensive compression/publication is deferred until the JPEG has been published.
++ * No diagnostic failure changes the photograph. One reservation bounds scratch and worker load. */
+ internal class Iris27024StageDump private constructor(
+-    private val context: Context, private val uri: Uri, private val path: String,
+-    private val stream: ZipOutputStream, private val width: Int, private val height: Int,
++    private val context: Context, private val dir: File, private val path: String,
+ ) {
+-    private var failed=false
+-    private var closed=false
+-    private var stages=0
+-
+-    fun capture(name: String, texture: Int) {
+-        if(failed||closed)return
+-        val gl=GLES30.GL_READ_FRAMEBUFFER
+-        val stateNames=intArrayOf(GLES30.GL_READ_FRAMEBUFFER_BINDING,GLES30.GL_PIXEL_PACK_BUFFER_BINDING,
+-            GLES30.GL_PACK_ALIGNMENT,GLES30.GL_PACK_ROW_LENGTH,GLES30.GL_PACK_SKIP_PIXELS,GLES30.GL_PACK_SKIP_ROWS)
+-        val state=IntArray(stateNames.size)
+-        val fbo=IntArray(1)
+-        for(i in stateNames.indices)GLES30.glGetIntegerv(stateNames[i],state,i)
+-        try{
+-            require(texture!=0)
+-            GLES30.glGenFramebuffers(1,fbo,0);check(fbo[0]!=0)
+-            GLES30.glBindFramebuffer(gl,fbo[0])
+-            GLES30.glFramebufferTexture2D(gl,GLES30.GL_COLOR_ATTACHMENT0,GLES30.GL_TEXTURE_2D,texture,0)
+-            GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT0)
+-            check(GLES30.glCheckFramebufferStatus(gl)==GLES30.GL_FRAMEBUFFER_COMPLETE)
+-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER,0)
+-            GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT,1)
+-            GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH,0)
+-            GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_PIXELS,0)
+-            GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_ROWS,0)
+-            val rows=minOf(32,height)
+-            val bytes=ByteBuffer.allocateDirect(width*rows*8).order(ByteOrder.nativeOrder())
+-            val out=ByteArray(bytes.capacity())
+-            stream.putNextEntry(ZipEntry("$name.rgba16f"))
+-            for(y in 0 until height step rows){
+-                val count=minOf(rows,height-y);val n=width*count*8
+-                bytes.clear()
+-                GLES30.glReadPixels(0,y,width,count,GLES30.GL_RGBA,GLES30.GL_HALF_FLOAT,bytes)
+-                val error=GLES30.glGetError();check(error==GLES30.GL_NO_ERROR){"read error 0x${error.toString(16)}"}
+-                bytes.position(0);bytes.get(out,0,n);stream.write(out,0,n)
++    private val manifest=ArrayList<String>()
++    private var bytes=0L
++    private var sequence=0
++    private var handedOff=false
++    fun coroutineContext():CoroutineContext = active.asContextElement(this)+DngCaptureDiagnostics.context(dir.name)
++    private fun stage(name:String, size:Long, layout:String, writer:(OutputStream)->Unit) {
++        val filename="%04d_%s.bin".format(java.util.Locale.ROOT,++sequence,name.replace(Regex("[^A-Za-z0-9_.-]"),"_"))
++        val file=File(dir,filename)
++        try {
++            check(size>=0 && bytes+size<=MAX_BYTES && dir.usableSpace>=size+RESERVE_BYTES) { "scratch limit" }
++            file.outputStream().buffered(256*1024).use(writer)
++            check(file.length()==size) { "incomplete stage" }
++            bytes+=size;manifest.add("$filename	$size	$layout")
++        }catch(e:Exception){file.delete();manifest.add("SKIPPED	$name	${e.message}")}
++        catch(e:OutOfMemoryError){file.delete();manifest.add("SKIPPED	$name	memory limit")}
++    }
++    fun buffer(name:String,source:ByteBuffer,layout:String){
++        val b=source.duplicate();stage(name,b.remaining().toLong(),layout){out->
++            val chunk=ByteArray(256*1024);while(b.hasRemaining()){val n=minOf(b.remaining(),chunk.size);b.get(chunk,0,n);out.write(chunk,0,n)}
++        }
++    }
++    fun text(name:String,value:String)=buffer(name,ByteBuffer.wrap(value.toByteArray(Charsets.UTF_8)),"UTF-8")
++    fun floats(name:String,values:FloatArray?,layout:String="float32 LE"){
++        if(values==null)return
++        stage(name,values.size*4L,layout){out->
++            val b=ByteBuffer.allocate(256*1024).order(ByteOrder.LITTLE_ENDIAN)
++            for(v in values){if(b.remaining()<4){out.write(b.array(),0,b.position());b.clear()};b.putFloat(v)}
++            out.write(b.array(),0,b.position())
++        }
++    }
++    fun bitmap(name:String,value:Bitmap){
++        val size=value.byteCount
++        stage(name,size.toLong(),"bitmap ${value.config} ${value.width}x${value.height} rowBytes=${value.rowBytes} native=${ByteOrder.nativeOrder()} colorSpace=${value.colorSpace}") { out ->
++            check(size<=128*1024*1024) { "bitmap readback limit" }
++            val b=ByteBuffer.allocate(size);value.copyPixelsToBuffer(b);out.write(b.array())
++        }
++    }
++    fun file(name:String,value:File)=stage(name,value.length(),"original file bytes"){out->value.inputStream().use{it.copyTo(out)}}
++    fun gainTable(name:String,map:DngProfileGainTableMap?){
++        if(map==null || !map.isValid)return
++        try{buffer(name,ByteBuffer.wrap(map.encodeProfileGainTableMap2(ByteOrder.LITTLE_ENDIAN)),"DNG PGTM2 float32 LE")}
++        catch(e:Exception){manifest.add("SKIPPED	$name	${e.message}")}
++        catch(e:OutOfMemoryError){manifest.add("SKIPPED	$name	memory limit")}
++    }
++    fun capture(name:String,texture:Int,width:Int,height:Int,format:Int=GLES30.GL_RGBA,type:Int=GLES30.GL_HALF_FLOAT,bpp:Int=8){
++        if(texture==0 || width<=0 || height<=0)return
++        stage(name,width.toLong()*height*bpp,"GL ${width}x${height} format=$format type=$type bpp=$bpp bottom-up native=${ByteOrder.nativeOrder()}"){out->
++            val gl=GLES30.GL_READ_FRAMEBUFFER
++            val names=intArrayOf(GLES30.GL_READ_FRAMEBUFFER_BINDING,GLES30.GL_PIXEL_PACK_BUFFER_BINDING,GLES30.GL_PACK_ALIGNMENT,GLES30.GL_PACK_ROW_LENGTH,GLES30.GL_PACK_SKIP_PIXELS,GLES30.GL_PACK_SKIP_ROWS)
++            val state=IntArray(names.size);val fbo=IntArray(1)
++            for(i in names.indices)GLES30.glGetIntegerv(names[i],state,i)
++            try{
++                GLES30.glGenFramebuffers(1,fbo,0);check(fbo[0]!=0)
++                GLES30.glBindFramebuffer(gl,fbo[0]);GLES30.glFramebufferTexture2D(gl,GLES30.GL_COLOR_ATTACHMENT0,GLES30.GL_TEXTURE_2D,texture,0)
++                GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT0)
++                check(GLES30.glCheckFramebufferStatus(gl)==GLES30.GL_FRAMEBUFFER_COMPLETE)
++                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER,0)
++                GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT,1)
++                for(i in 3 until names.size)GLES30.glPixelStorei(names[i],0)
++                val rows=minOf(32,height);val b=ByteBuffer.allocateDirect(width*rows*bpp).order(ByteOrder.nativeOrder());val chunk=ByteArray(b.capacity())
++                for(y in 0 until height step rows){val count=minOf(rows,height-y);val n=width*count*bpp;b.clear();GLES30.glReadPixels(0,y,width,count,format,type,b)
++                    val error=GLES30.glGetError();check(error==GLES30.GL_NO_ERROR){"read error 0x${error.toString(16)}"};b.position(0);b.get(chunk,0,n);out.write(chunk,0,n)}
++            }finally{
++                GLES30.glBindFramebuffer(gl,state[0]);GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER,state[1]);for(i in 2 until names.size)GLES30.glPixelStorei(names[i],state[i]);if(fbo[0]!=0)GLES30.glDeleteFramebuffers(1,fbo,0)
+             }
+-            stream.closeEntry();stages++
+-        }catch(e:Exception){
+-            if(e.message?.contains("0x507")==true||EGL14.eglGetCurrentContext()==EGL14.EGL_NO_CONTEXT)throw e
+-            failed=true;PLog.w("Iris27024Dump","Diagnostic read/write skipped: ${e.message}")
+-            repeat(8){ val error=GLES30.glGetError(); if(error==0x507)throw IllegalStateException("diagnostic GL context lost 0x507") }
+-        }finally{
+-            GLES30.glBindFramebuffer(gl,state[0]);GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER,state[1])
+-            for(i in 2 until state.size)GLES30.glPixelStorei(stateNames[i],state[i])
+-            if(fbo[0]!=0)GLES30.glDeleteFramebuffers(1,fbo,0)
+         }
++        // Context loss is a genuine renderer failure, not a diagnostic storage failure.
++        if(EGL14.eglGetCurrentContext()==EGL14.EGL_NO_CONTEXT)error("diagnostic GL context lost")
+     }
+-    fun finish(photoCompleted:Boolean){
+-        if(closed)return
+-        closed=true
++    fun finish(){
++        if(handedOff)return
+         try{
+-            if(!failed&&photoCompleted&&stages>0){
+-                stream.putNextEntry(ZipEntry("layout.txt"))
+-                stream.write(("width=$width\nheight=$height\nformat=IEEE754 binary16 RGBA, byteOrder=${ByteOrder.nativeOrder()}\n"+
+-                    "rowOrder=GL bottom to top\ncolorDomain=unencoded linear camera RGB, reference exposure\n"+
+-                    "stages=01_resolved,02_denoised,03_chroma_cleanup\nactualStages=$stages\n").toByteArray(Charsets.UTF_8))
+-                stream.closeEntry()
++            buffer("capture_log",ByteBuffer.wrap(DngCaptureDiagnostics.makerNote()),"Photon capture log")
++            File(dir,"manifest.txt").writeText("schema=27028-v1\nentries: filename,bytes,layout\n"+manifest.joinToString("\n"))
++            worker.execute{compress()};handedOff=true
++        }catch(e:Exception){PLog.w("Iris27028Dump","Queue failed: ${e.message}")}
++    }
++    fun discardUnlessQueued(){if(!handedOff){dir.deleteRecursively();reserved.set(false)}}
++    private fun compress(){
++        val archive=File(dir.parentFile,"${dir.name}.tar.zst.part")
++        var handle=0L;var uri:android.net.Uri?=null
++        try{
++            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
++            check(dir.usableSpace>=bytes+RESERVE_BYTES){"archive scratch limit"}
++            waitIdle();handle=Iris27028ArchiveNative.open(archive.absolutePath);check(handle!=0L){"Zstandard backend unavailable"}
++            val chunk=ByteArray(1024*1024);val direct=ByteBuffer.allocateDirect(chunk.size)
++            for(f in checkNotNull(dir.listFiles()).sortedBy{it.name}){
++                waitIdle();check(Iris27028ArchiveNative.begin(handle,f.name,f.length()))
++                f.inputStream().use{input->while(true){waitIdle();val n=input.read(chunk);if(n<0)break;direct.clear();direct.put(chunk,0,n);check(Iris27028ArchiveNative.write(handle,direct,n))}}
++                check(Iris27028ArchiveNative.end(handle))
+             }
+-            stream.close()
+-            if(!failed&&photoCompleted&&stages>0)DngCaptureDiagnostics.put("27024.intermediateDump",path)
+-            else failed=true
+-        }catch(e:Exception){failed=true;PLog.w("Iris27024Dump","Diagnostic close skipped: ${e.message}")}
+-        if(failed)runCatching{context.contentResolver.delete(uri,null,null)}
++            val ok=Iris27028ArchiveNative.close(handle);handle=0;check(ok)
++            waitIdle();uri=checkNotNull(SimpleStorageHelper.getOrCreateIrisFileUri(context,path,"application/zstd",false))
++            checkNotNull(context.contentResolver.openOutputStream(uri,"w")).use{out->archive.inputStream().use{input->while(true){waitIdle();val n=input.read(chunk);if(n<0)break;out.write(chunk,0,n)}}}
++            PLog.i("Iris27028Dump","Saved $path bytes=${archive.length()}")
++        }catch(e:Throwable){uri?.let{runCatching{context.contentResolver.delete(it,null,null)}};PLog.w("Iris27028Dump","Archive failed: ${e.message}")}
++        finally{if(handle!=0L)runCatching{Iris27028ArchiveNative.close(handle)};archive.delete();dir.deleteRecursively();reserved.set(false)}
+     }
+-    companion object {
++    companion object{
+         const val KEY="pref_iris_27024_intermediate_dump"
+-        fun open(context:Context,width:Int,height:Int):Iris27024StageDump? {
+-            val app=context.applicationContext as? PhotonCamera ?: return null
+-            val enabled=runCatching{app.settingsManager.getBoolean(SettingsManager.SCOPE_GLOBAL,KEY,false)}.getOrDefault(false)
+-            if(!enabled)return null
+-            if(width<=0||height<=0||width.toLong()*height>16_000_000L)return null
+-            val path="diagnostics/27024-${System.currentTimeMillis()}-${UUID.randomUUID()}.zip"
+-            var uri:Uri?=null
++        private const val MAX_BYTES=4L*1024*1024*1024
++        private const val RESERVE_BYTES=512L*1024*1024
++        private val active=ThreadLocal<Iris27024StageDump?>()
++        private val reserved=AtomicBoolean(false)
++        private val busy=AtomicInteger(0)
++        private val worker=Executors.newSingleThreadExecutor()
++        fun current()=active.get()
++        fun captureStarted(){busy.incrementAndGet()}
++        fun captureEnded(){busy.decrementAndGet()}
++        private fun waitIdle(){while(busy.get()>0)Thread.sleep(100)}
++        fun open(context:Context):Iris27024StageDump?{
++            val app=context.applicationContext as? PhotonCamera ?:return null
++            if(!runCatching{app.settingsManager.getBoolean(SettingsManager.SCOPE_GLOBAL,KEY,false)}.getOrDefault(false))return null
++            if(!reserved.compareAndSet(false,true)){PLog.w("Iris27028Dump","Previous archive still active; diagnostic capture skipped");return null}
+             return try{
+-                val target=checkNotNull(SimpleStorageHelper.getOrCreateIrisFileUri(context,path,"application/zip",false))
+-                uri=target
+-                val stream=ZipOutputStream(checkNotNull(context.contentResolver.openOutputStream(target,"w")))
+-                stream.setLevel(Deflater.BEST_SPEED)
+-                Iris27024StageDump(context,target,path,stream,width,height)
+-            }catch(e:Exception){
+-                uri?.let{runCatching{context.contentResolver.delete(it,null,null)}}
+-                PLog.w("Iris27024Dump","Diagnostic storage unavailable: ${e.message}");null
+-            }
++                val root=File(context.cacheDir,"iris27028_diagnostics");root.mkdirs()
++                root.listFiles()?.forEach{it.deleteRecursively()}
++                val id="27028-${System.currentTimeMillis()}-${UUID.randomUUID()}"
++                val dir=File(root,id);check(dir.mkdir() && dir.usableSpace>RESERVE_BYTES)
++                Iris27024StageDump(context.applicationContext,dir,"diagnostics/$id.tar.zst")
++            }catch(e:Exception){reserved.set(false);PLog.w("Iris27028Dump","Storage unavailable: ${e.message}");null}
+         }
+     }
+ }
++private object Iris27028ArchiveNative {
++    init { System.loadLibrary("dngCreator") }
++    external fun open(path:String):Long
++    external fun begin(handle:Long,name:String,size:Long):Boolean
++    external fun write(handle:Long,buffer:ByteBuffer,count:Int):Boolean
++    external fun end(handle:Long):Boolean
++    external fun close(handle:Long):Boolean
++}
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27027AdaptiveMetering.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27027AdaptiveMetering.kt
+index e2e598aa59fa45e51fa71518bd502d2d509c368a..8aef057f635dd8e3804f5b24d83f63c71621ccb6 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27027AdaptiveMetering.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27027AdaptiveMetering.kt
+@@ -18,7 +18,8 @@ internal object Iris27027AdaptiveMetering {
+     }
+     data class Target(val sourceWidth: Int, val sourceHeight: Int, val regions: List<Region>)
+     data class Plan(val shortTet: Float, val longTet: Float, val portraitTet: Float,
+-                    val subjectEv: Float, val p99: Float, val mode: String)
++                    val subjectEv: Float, val p99: Float, val mode: String,
++                    val subjectRecoveryEv27028: Float = 0f)
+     private const val FLOOR = 10.0 / 32768.0
+     private const val MAX_EV = 0.20f
+     private const val HEADROOM = 0.90f
+@@ -40,7 +41,11 @@ internal object Iris27027AdaptiveMetering {
+         var subjectLog = 0.0
+         var subjectWeight = 0.0
+         val spots = target.regions.filter { it.kind == Kind.SPOT }
+-        val subjects = spots.ifEmpty { target.regions.filter { it.kind == Kind.FACE } }
++        val faces = target.regions.filter { it.kind == Kind.FACE }
++        // A normal AF/AE rectangle is not necessarily a deliberate tap. A verified
++        // face therefore outranks that incidental rectangle; without a face retain V2 spot behavior.
++        val subjects = faces.ifEmpty { spots }
++        var subjectLuma = 0.0
+         for (y in 0 until height) for (x in 0 until width) {
+             val i = y * width + x
+             val r = rgb[3*i]; val g = rgb[3*i+1]; val b = rgb[3*i+2]
+@@ -63,6 +68,7 @@ internal object Iris27027AdaptiveMetering {
+                 w = maxOf(w,region.weight*falloff)
+             }
+             subjectLog += w*logSignal; subjectWeight += w
++            subjectLuma += w * maxOf(0f, .2126f*r + .7152f*g + .0722f*b)
+         }
+         val global = globalLog/n
+         val signal = (kotlin.math.exp(global)-FLOOR).coerceAtLeast(0.0)
+@@ -77,7 +83,7 @@ internal object Iris27027AdaptiveMetering {
+         val hasSubject = subjectWeight >= 4.0
+         val targetLog = if (hasSubject) subjectLog/subjectWeight else centreLog/centreWeight
+         // Cap face/spot influence; no exposure jumps for nearly uniform scenes.
+-        val influence = if (hasSubject) .35 else .20*sceneContrast
++        val influence = if (hasSubject && faces.isNotEmpty()) .70 else if (hasSubject) .35 else .20*sceneContrast
+         val subjectEv = ((global-targetLog)/LOG2*influence).toFloat().coerceIn(-MAX_EV,MAX_EV)
+         val boundedEv = if (abs(subjectEv) < .015f) 0f else subjectEv
+         val subjectGain = 2f.pow(boundedEv)
+@@ -92,9 +98,18 @@ internal object Iris27027AdaptiveMetering {
+         if (longCeiling < longFloor) return null
+         val newLong = (longTet*subjectGain).coerceIn(longFloor,longCeiling)
+         val newPortrait = (portraitTet*(newLong/longTet)).coerceIn(newShort,maxOf(maxTet,portraitTet))
++        // Recover only a measured dark, spatially supported face, not skin-coloured pixels.
++        // This is a budget for cancelling a subsequent NEGATIVE preview match, not an extra EV.
++        // Leave ordinary faces, bright faces, low-light bypass and manual compensation unchanged.
++        val faceLuma = if (hasSubject && faces.isNotEmpty()) subjectLuma/subjectWeight else 0.0
++        val renderedFaceLuma = faceLuma * newLong / currentTet
++        val recovery = if (hasSubject && faces.isNotEmpty() && renderedFaceLuma > 0.0 &&
++            renderedFaceLuma < .18 && p99 >= 2.0 * faceLuma) {
++            (ln(.18/renderedFaceLuma)/LOG2).toFloat().coerceIn(0f,.45f)
++        } else 0f
+         if (abs(ln((newShort/shortTet).toDouble())/LOG2) < .015 &&
+-            abs(ln((newLong/longTet).toDouble())/LOG2) < .015) return null
++            abs(ln((newLong/longTet).toDouble())/LOG2) < .015 && recovery < .015f) return null
+         return Plan(newShort,newLong,newPortrait,boundedEv,p99,
+-            if (hasSubject) (if (spots.isNotEmpty()) "SPOT" else "FACE") else "BALANCED_CENTER_HIGHLIGHT")
++            if (hasSubject) (if (faces.isNotEmpty()) "FACE" else "SPOT") else "BALANCED_CENTER_HIGHLIGHT", recovery)
+     }
+ }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27028SdrPolicy.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27028SdrPolicy.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e415a32d9f7026f20e8af248ca2757eb11180a3
+--- /dev/null
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27028SdrPolicy.kt
+@@ -0,0 +1,36 @@
++package com.hinnka.mycamera.processor.experimentc.original129.raw
++
++/** Narrow safeguards for the independent C Photo SDR rendering owner. */
++internal object Iris27028SdrPolicy {
++    // A viewfinder match can only be relaxed toward zero, never made positive.
++    fun preserveSubjectExposure(matchEv: Float, budgetEv: Float): Float {
++        if (!matchEv.isFinite() || !budgetEv.isFinite() || matchEv >= 0f || budgetEv <= 0f) return matchEv
++        return minOf(0f, matchEv + budgetEv.coerceIn(0f, .45f))
++    }
++
++    /** gamma=1: table interpolation is g(x)=linear(g[i-1],g[i]). The output x*g(x)
++     * has derivative g[i]+i*(g[i]-g[i-1]) at the right end of a falling interval.
++     * The bound i/(i+1)*g[i-1] guarantees nonnegative slope throughout that interval.
++     * Bilinear spatial blending preserves the inequality for a fixed RGB ray and position.
++     * Start at N=0.5 (normalized table coordinate), keep preceding knots and already-safe
++     * curves bit-identical, and never write to the original HDR map. Spatial variation and
++     * later tone stages are distinct issues; this is not proof of the observed JPEG defect. */
++    fun monotonicGainRows(gains: FloatArray, n: Int): FloatArray? {
++        if (n < 3 || gains.isEmpty() || gains.size % n != 0 ||
++            gains.any { !it.isFinite() || it <= 0f }) return null
++        val first = maxOf(1, n / 2)
++        var result: FloatArray? = null
++        for (row in gains.indices step n) for (i in first until n) {
++            val source = result ?: gains
++            val previous = source[row + i - 1]
++            val bound = (previous.toDouble()*i/(i+1.0)).toFloat()
++            // Next representable float above the mathematical bound avoids FP32 round-down.
++            val safe = if (bound > 0f) java.lang.Math.nextUp(bound) else bound
++            if (source[row+i] < safe) {
++                if (result == null) result = gains.copyOf()
++                result[row+i] = minOf(previous,safe)
++            }
++        }
++        return result
++    }
++}
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+index d623dcba2e0046205b35035e4b553a69db8ed8a9..33589ca05f03b0183adbf3db64d06b1d1df2efe9 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+@@ -1002,7 +1002,7 @@ class RawDemosaicProcessor {
+         var chromaScratch27018 = 0
+         var chromaTarget27018 = 0
+         val mgcDenoise1291 = if (photo1291) GlesMgcDenoise() else null
+-        val stageDump27024=if(photo1291 && mode==MgcSpatialGpuDenoiseMode.SABRE_DEFAULT) Iris27024StageDump.open(context,width,height) else null
++        val stageDump27024=if(photo1291 && mode==MgcSpatialGpuDenoiseMode.SABRE_DEFAULT) Iris27024StageDump.current() else null
+         var demosaicNoiseTransfer: DemosaicNoiseTransfer? = null
+         val totalStartNs = System.nanoTime()
+         try {
+@@ -1210,7 +1210,7 @@ class RawDemosaicProcessor {
+             if (workingFloatTexture == 0) {
+                 workingFloatTexture = demosaicTextureId
+             }
+-            stageDump27024?.capture("01_resolved",workingFloatTexture)
++            stageDump27024?.capture("01_resolved",workingFloatTexture,width,height)
+             val preparationMs = (System.nanoTime() - preparationStartNs) / 1_000_000L
+             var blackBoxReadSubmitMs = 0L
+             var blackBoxParameterMs = 0L
+@@ -1378,7 +1378,7 @@ class RawDemosaicProcessor {
+                 )
+             }
+ 
+-            stageDump27024?.capture("02_denoised",workingFloatTexture)
++            stageDump27024?.capture("02_denoised",workingFloatTexture,width,height)
+             // Photo Sabre only, after measured noise processing and before the single
+             // shared linear RGB handoff to metering, Adobe SDR/HDR and sharpening.
+             if (photo1291 && mode == MgcSpatialGpuDenoiseMode.SABRE_DEFAULT) {
+@@ -1395,7 +1395,7 @@ class RawDemosaicProcessor {
+                 PLog.i(TAG, "IRIS_27018_C_CHROMA calibrated D50 defringe + multi-radius FCC before linear handoff")
+                 DngCaptureDiagnostics.put("chroma27018.policy", "calibrated_defringe_multiradius_fcc")
+             }
+-            stageDump27024?.capture("03_chroma_cleanup",workingFloatTexture)
++            stageDump27024?.capture("03_chroma_cleanup",workingFloatTexture,width,height)
+             val gpuReturnStartNs = System.nanoTime()
+             exportedTexture = gpuLinearRgbSource
+                 ?.takeIf { it.storage == GpuLinearRgbStorage.RGBA16UI }
+@@ -1486,7 +1486,6 @@ class RawDemosaicProcessor {
+         } finally {
+             GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
+             GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+-            stageDump27024?.finish(completed)
+             mgcDenoise1291?.release()
+             if (transientDenoiseTargetTexture != 0) MgcGlesSurfaces.deleteTextures(transientDenoiseTargetTexture)
+             MgcGlesSurfaces.deleteTextures(chromaScratch27018, chromaTarget27018)
+@@ -3264,6 +3263,7 @@ class RawDemosaicProcessor {
+                             viewfinderReference = legacyAutoExposureRequest
+                                 ?.takeUnless { skipHdrNetViewfinderMatch }
+                                 ?.referenceFrame,
++                            subjectRecoveryEv27028 = solvedSceneExposure?.subjectRecoveryEv27028 ?: 0f,
+                             outputRotation = actualRotation,
+                             // HDRNet's ratio describes capture exposure, not the DCP profile's
+                             // independent BaselineExposureOffset rendering adjustment.
+@@ -3860,6 +3860,7 @@ class RawDemosaicProcessor {
+                 borrowedGpuSource?.stackCompletionTimeline,
+                 if (hasActiveWarp) photonSharpenTuning.copy(sharpenSupport27027 = null) else photonSharpenTuning,
+             )
++            Iris27024StageDump.current()?.capture("after_sharpen",sharpenTextureId,actualWidth,actualHeight)
+             PLog.d(TAG, "Sharpen Pass took: ${System.currentTimeMillis() - sharpenStart}ms")
+             // combinedTextureId 已被 sharpenPass 消费，提前释放
+             if (combinedTextureId != 0) {
+@@ -4285,6 +4286,7 @@ class RawDemosaicProcessor {
+                     inputTextureId = combinedOutput.encodedTextureId,
+                     photonSharpenTuning = config.photonSharpenTuning.copy(sharpenSupport27027 = null),
+                 )
++                Iris27024StageDump.current()?.capture("after_sharpen_tile_${tile.index}",sharpenTextureId,workWidth,workHeight)
+                 if (config.includeHdrReference) {
+                     setupHdrReferenceFramebuffer(workWidth, workHeight)
+                     renderHdrReferencePass(
+@@ -4613,6 +4615,7 @@ class RawDemosaicProcessor {
+         sourceToShortGain: Float,
+         hdrNetPostExposureEv: Float? = null,
+         hdrNetInputExposureEv: Float? = null,
++        subjectRecoveryEv27028: Float = 0f,
+         colorCorrectionMatrix: FloatArray,
+         hueSatMap: DcpHueSatMap?,
+         hueSatMapSupportsOverrange: Boolean,
+@@ -4659,6 +4662,7 @@ class RawDemosaicProcessor {
+                 sourceToShortGain = sourceToShortGain,
+                 hdrNetPostExposureEv = hdrNetPostExposureEv,
+                 hdrNetInputExposureEv = hdrNetInputExposureEv,
++                subjectRecoveryEv27028 = subjectRecoveryEv27028,
+                 colorCorrectionMatrix = colorCorrectionMatrix,
+                 hueSatMap = hueSatMap,
+                 hueSatMapSupportsOverrange = hueSatMapSupportsOverrange,
+@@ -6631,6 +6635,18 @@ class RawDemosaicProcessor {
+     ): RawCombinedRenderOutput? {
+         val outputTransform = computeWorkingToOutputTransform(outputWorkingColorSpace, ColorSpace.SRGB)
+         setupEngineToneFramebuffer(viewportWidth, viewportHeight)
++        // Do not replace actualMetadata or the HDR reference's gain table. Guard only this SDR pass.
++        val sdrMetadata27028 = if (metadata.sdrPgtmGuard27028 && applyProfileGainTableMap) {
++            metadata.copy(profileGainTableMap = metadata.profileGainTableMap?.sdrMonotonic27028)
++        } else metadata
++        val dump27028=Iris27024StageDump.current()
++        val dumpLabel27028=if(dump27028!=null) "${globalOriginX}_${globalOriginY}_${viewportWidth}x${viewportHeight}" else ""
++        if(dump27028!=null){
++            dump27028.capture("profile_rgb_before_pgtm_$dumpLabel27028",inputTextureId,viewportWidth,viewportHeight)
++            dump27028.gainTable("pgtm_original_$dumpLabel27028",metadata.profileGainTableMap)
++            if(sdrMetadata27028.profileGainTableMap !== metadata.profileGainTableMap)dump27028.gainTable("pgtm_sdr_guard_$dumpLabel27028",sdrMetadata27028.profileGainTableMap)
++            dump27028.text("tone_geometry_$dumpLabel27028","full=${fullImageWidth}x${fullImageHeight} global=${globalWidth}x${globalHeight} engine=$colorEngine naturalHighlight=$naturalHighlight27009 baseline=${metadata.baselineExposure} dcpBaseline=${dcpBaselineExposureOffsetOrZero(dcpRenderPlan)} exposure=$profileExposureUniforms tone=$rawToneMappingParameters profileToEngine=${profileToEngineTransform.contentToString()} outputTransform=${outputTransform.contentToString()}")
++        }
+         if (!renderEngineTonePass(
+                 inputTextureId = inputTextureId,
+                 dcpRenderPlan = dcpRenderPlan,
+@@ -6638,7 +6654,7 @@ class RawDemosaicProcessor {
+                 colorEngine = colorEngine,
+                 profileToEngineTransform = profileToEngineTransform,
+                 profileExposureUniforms = profileExposureUniforms,
+-                metadata = metadata,
++                metadata = sdrMetadata27028,
+                 applyProfileGainTableMap = applyProfileGainTableMap,
+                 profileBaselineExposureOffsetEv = dcpBaselineExposureOffsetOrZero(dcpRenderPlan),
+                 globalOriginX = globalOriginX,
+@@ -6656,6 +6672,7 @@ class RawDemosaicProcessor {
+             return null
+         }
+         val linearOutputTextureId = engineToneTextureId
++        dump27028?.capture("pgtm_adobe_fused_$dumpLabel27028",linearOutputTextureId,viewportWidth,viewportHeight)
+         val srgbInputTextureId = if (needsAdjustmentPass(
+                 shadowsHighlightsParams = shadowsHighlightsParams,
+                 rawBlacksAdjustment = rawBlacksAdjustment,
+@@ -6681,6 +6698,7 @@ class RawDemosaicProcessor {
+             linearOutputTextureId
+         }
+ 
++        if(srgbInputTextureId!=linearOutputTextureId)dump27028?.capture("sdr_adjusted_$dumpLabel27028",srgbInputTextureId,viewportWidth,viewportHeight)
+         setupCombinedFramebuffer(viewportWidth, viewportHeight)
+         if (!renderSrgbPass(
+             inputTextureId = srgbInputTextureId,
+@@ -6690,6 +6708,7 @@ class RawDemosaicProcessor {
+         )) {
+             return null
+         }
++        dump27028?.capture("encoded_before_sharpen_$dumpLabel27028",combinedTextureId,viewportWidth,viewportHeight)
+         return RawCombinedRenderOutput(
+             encodedTextureId = combinedTextureId,
+             linearSdrTextureId = srgbInputTextureId,
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawMetadata.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawMetadata.kt
+index 2a2a6c8856afe5fa309694843cf9490a13b696ce..187741bd6682c83d47812b4abdfb7c82ff2c5b48 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawMetadata.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawMetadata.kt
+@@ -199,6 +199,8 @@ data class RawMetadata(
+     val profileGainTableMap: DngProfileGainTableMap? = null,
+     /** Whether the exact CaptureResult paired with this RAW reported at least one face. */
+     val sceneHasFace: Boolean = false,
++    /** Process-local C Photo SDR guard; never changes HDR-reference map or serialized DNG. */
++    val sdrPgtmGuard27028: Boolean = false,
+ ) {
+     fun withNoiseProfileSelection(selection: RawNoiseProfileSelection): RawMetadata {
+         val profile = when (selection) {
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureEstimator.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureEstimator.kt
+index 0834c10b9e96bbed3f98b2a52560ac051226a599..deb86b8cd736b5975ed03b257e1a6c92aa8bf1c9 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureEstimator.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureEstimator.kt
+@@ -59,6 +59,7 @@ internal data class RawSceneExposureEstimate(
+     val fractionPixelsClippedAtFinalShortTet: Float,
+     /** Capture-time MGC AE inputs and outputs embedded in the DNG as photon:SummaryText. */
+     val summaryText: String,
++    val subjectRecoveryEv27028: Float = 0f,
+ ) {
+     init {
+         require(hdrRatio.isFinite() && hdrRatio >= 1f)
+@@ -1529,13 +1530,19 @@ internal object RawSceneExposureEstimator {
+                         baseClipping != null && newClipping != null && newClipping <= baseClipping
+                 }
+                 val fusion = adaptiveFusion27027 ?: baselineFusion27027
++                val subjectRecoveryEv27028 = if (adaptiveFusion27027 != null) plan27027?.subjectRecoveryEv27028 ?: 0f else 0f
+                 val meterAudit27027 = if (adaptiveMetering27027 != null) {
+                     "meter27027 applied=${adaptiveFusion27027 != null} mode=${plan27027?.mode} " +
+-                        "subjectEv=${plan27027?.subjectEv} peak99=${plan27027?.p99} " +
++                        "subjectEv=${plan27027?.subjectEv} peak99=${plan27027?.p99} recovery27028=$subjectRecoveryEv27028 " +
+                         "baseShort=${baselineFusion27027.finalShortGain} finalShort=${fusion.finalShortGain} " +
+                         "baseLong=${baselineFusion27027.finalLongGain} finalLong=${fusion.finalLongGain}"
+                 } else ""
+                 if (meterAudit27027.isNotEmpty()) PLog.i(TAG,meterAudit27027)
++                Iris27024StageDump.current()?.let{dump->
++                    dump.floats("calibrated_raw_meter",frame.rgb,"float32 LE ${frame.width}x${frame.height} RGB")
++                    dump.floats("face_mask",faceMask)
++                    dump.text("adaptive_meter_decision","$meterAudit27027 target=$adaptiveMetering27027 currentTet=${measurement.currentTetMs} manualEv=${metadata.exposureCompensation}")
++                }
+                 if (mergedRenderingSnr27011 != null) PLog.i(TAG,
+                     "IRIS_27011_RENDER_LATITUDE legacyGain=$legacyGain27011 requestedGain=$requestedGain27011 " +
+                         "mergedSnr=$mergedRenderingSnr27011 signal=${measurement.geometricSignal} " +
+@@ -1683,6 +1690,7 @@ internal object RawSceneExposureEstimator {
+                     safeUnderexposure = fastMomentsStats.safeUnderexposure,
+                     fractionPixelsClippedAtFinalShortTet =
+                         fractionPixelsClippedAtFinalShortTet,
++                    subjectRecoveryEv27028 = subjectRecoveryEv27028,
+                     summaryText = buildSummaryText(
+                         models = activeModels,
+                         frame = frame,
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureMatcher.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureMatcher.kt
+index 511742bfd917cd776be627a0a2aa1e63b7feda25..fc901784f800d8f5a0939205b2c1379193295585 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureMatcher.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawSceneExposureMatcher.kt
+@@ -57,6 +57,7 @@ internal object RawSceneExposureMatcher {
+                         fractionPixelsClippedAtFinalShortTet =
+                             estimate.fractionPixelsClippedAtFinalShortTet,
+                         summaryText = estimate.summaryText,
++                        subjectRecoveryEv27028 = estimate.subjectRecoveryEv27028,
+                     )
+                 }
+             }
+@@ -78,6 +79,7 @@ internal data class RawSceneExposureResult(
+     val safeUnderexposure: Float,
+     val fractionPixelsClippedAtFinalShortTet: Float,
+     val summaryText: String? = null,
++    val subjectRecoveryEv27028: Float = 0f,
+ ) {
+     init {
+         require(hdrRatio.isFinite() && hdrRatio >= 1f)
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+index 79ee49a0950b79d8dc3c12e180d18f2a61bed898..bf2ff3bf32b188b829fab82692f2c5d0396faeb4 100644
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -33,7 +33,6 @@
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference ns0:key="@string/pref_hdrx_nr_key" ns0:defaultValue="@bool/pref_hdrx_nr_default" ns0:layout="@layout/preference_with_margin" ns0:title="@string/hdrxNR" ns0:summary="" ns0:icon="@drawable/ic_gradient_black_24dp" />
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.Iris26995SuperResDenoisePreference ns0:key="pref_iris_26995_lkr_denoise" ns0:defaultValue="false" ns0:layout="@layout/preference_with_margin" ns0:title="Super Res Denoise" ns0:summary="ON: Enable LK-R denoising. OFF: Bypass LK-R denoising to preserve detail and grain. Applies only when Super Res is on." ns0:icon="@drawable/ic_gradient_black_24dp" />
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference ns0:key="pref_iris_custom_noise_model" ns0:defaultValue="false" ns0:layout="@layout/preference_with_margin" ns0:title="@string/iris_custom_noise_model" ns0:summary="@string/iris_custom_noise_model_summary" ns0:icon="@drawable/ic_gradient_black_24dp" />
+-        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference ns0:key="pref_iris_27024_intermediate_dump" ns0:defaultValue="false" ns0:layout="@layout/preference_with_margin" ns0:title="Experiment C Processing Dumps" ns0:summary="Save full-resolution linear RGB before and after denoise and chroma cleanup in the Iris diagnostics folder. Super Res OFF Photo only; large files and slower capture. Default OFF." ns0:icon="@drawable/ic_developer" />
+         <Preference ns0:key="pref_iris_import_noise_model" ns0:layout="@layout/preference_with_margin" ns0:title="@string/iris_import_noise_model" ns0:summary="@string/iris_import_noise_model_summary" ns0:icon="@drawable/ic_save" />
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.UniversalSeekBarPreference ns0:key="pref_iris_luma_denoise_v2" ns0:layout="@layout/preference_seekbar" ns0:title="@string/iris_luma_denoise" ns0:summary="@string/iris_luma_denoise_summary" ns0:defaultValue="@string/pref_iris_luma_denoise_default" ns1:maxValue="2.0" ns1:minValue="0.0" ns1:isFloat="true" ns1:stepPerUnit="10" ns0:icon="@drawable/ic_grain_black_24dp" />
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.Iris26998CAdvancedDenoisePreference ns0:key="pref_iris_26998_c_denoise_luma" ns0:defaultValue="false" ns0:layout="@layout/preference_with_margin" ns0:title="Advanced Luma Denoise" ns0:summary="Customize SNR Levels" ns0:icon="@drawable/ic_grain_black_24dp" />
+@@ -76,6 +75,7 @@
+     </PreferenceCategory>
+     <PreferenceCategory ns0:layout="@layout/preference_category_layout" ns0:key="@string/pref_category_about_key" ns0:title="@string/about">
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference ns0:key="@string/pref_enable_logging_key" ns0:defaultValue="false" ns0:layout="@layout/preference_with_margin" ns0:title="@string/enable_logging" ns0:summary="@string/enable_logging_summary" ns0:icon="@drawable/ic_logging_document" />
++        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference ns0:key="pref_iris_27024_intermediate_dump" ns0:defaultValue="false" ns0:layout="@layout/preference_with_margin" ns0:title="Experiment C Processing Dumps" ns0:summary="Save lossless end-to-end capture diagnostics in one compressed archive. Super Res OFF Photo only; large files and slower capture. Default OFF." ns0:icon="@drawable/ic_developer" />
+         <PreferenceScreen ns0:layout="@layout/preference_with_margin" ns0:title="@string/about" ns0:key="@string/pref_about_key" ns0:icon="@drawable/ic_baseline_info_24">
+             <!-- IRIS_26523_ABOUT_MINIMAL_IRIS -->
+             <Preference ns0:layout="@layout/preference_about" ns0:title="@string/app_name" ns0:key="@string/pref_photoncamera" ns0:enabled="false" ns0:icon="@mipmap/ic_launcher" />
+diff --git a/app/version.properties b/app/version.properties
+index 3ff762b230673e614c850b04eeb325fc6191de7b..e0f9cbf92b40c12f43881d5bed467e2253f3fa95 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727027
+-VERSION_BUILD=27027
++VERSION_NAME=0.9727028
++VERSION_BUILD=27028
