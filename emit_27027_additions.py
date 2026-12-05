@@ -1,0 +1,19 @@
+from pathlib import Path
+import re,textwrap
+
+def add_pgtm_source(root,work):
+ raw=root/'app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw'
+ body=re.search(r'\bval CELL_SAMPLES = """\n.*?\n\s*"""\.trimIndent\(\)',(raw/'DngPhotonProfileGainTableAlgorithm.kt').read_text(),re.S).group(0)
+ assert body.count('${DcpHueSatMapGl.SHADER_FUNCTIONS}')==1
+ target=work/'Iris27023PgtmShader.kt'
+ target.write_text('package com.hinnka.mycamera.processor.experimentc.original129.raw\nobject Iris27023PgtmShader {\n'+body+'\n}\n')
+ return target
+
+def add_literals(root,out):
+ raw=root/'app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw'
+ def literal(path,name):
+  m=re.search(r'\bval '+name+r' = """\n(.*?)\n\s*"""\.trimIndent\(\)',path.read_text(),re.S);assert m;return textwrap.dedent(m.group(1))+'\n'
+ for name in ('Iris27018ChromaCleanup','Iris27023AuxiliaryLateResolve'):
+  (out/(name+'.frag')).write_text(literal(raw/(name+'.kt'),'shader'))
+  (out/(name+'.vert')).write_text(literal(raw/'RawFullscreenQuad.kt','VERTEX_SHADER'))
+ (out/'RawLinearUintToFloatPass27023.comp').write_text(literal(raw/'RawLinearUintToFloatPass.kt','COMPUTE_SHADER'))
