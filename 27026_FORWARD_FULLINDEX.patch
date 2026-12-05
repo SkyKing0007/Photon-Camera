@@ -1,0 +1,421 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+index 6eaaebc512d583c70a8c1d296a8a6f90d6a802f4..357cc873b11554afadc58c82d55e07091c1ca4bb 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+@@ -2097,7 +2097,8 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+         val processStartNs = System.nanoTime()
+         return try {
+             // Capture-local authority established before any noise-dependent processing.
+-            val calibratedNoise27025 = calibrateNormalNoise27025(frames, resolvedNoiseModels)
++            val noiseCalibration27026 = calibrateNormalNoise27026(frames, resolvedNoiseModels)
++            val calibratedNoise27025 = correctedNoise27026(resolvedNoiseModels.first(), noiseCalibration27026)
+             val normalNoise27025 = calibratedNoise27025 ?: resolvedNoiseModels.first().model
+             if (useCurrentGlContext) attachCurrentEgl() else initEgl()
+             ensureGles3()
+@@ -2197,6 +2198,13 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 kernelTuning = kernelTuning,
+                 noiseOverride27020 = calibratedNoise27025,
+             )
++            if (calibratedNoise27025 != null) {
++                val v18 = noiseVarianceAtSignal(0.18f, calibratedNoise27025.normalizedShotNoiseForShader(cfaPattern),
++                    calibratedNoise27025.normalizedReadNoiseForShader(cfaPattern))
++                val snr18 = if (v18 > 0f) 0.18f / sqrt(v18) else 0f
++                PLog.i(SABRE_TAG, "27026 calibrated SNR scene=${kernelTuning.referenceSnr} reference18=$snr18")
++                DngCaptureDiagnostics.put("noise27026.snr18", snr18)
++            }
+             val noiseFrames = arrayListOf<MgcSabreMergedNoiseModel.Frame>()
+             PLog.i(
+                 SABRE_TAG,
+@@ -2246,11 +2254,10 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+             val identityWeight = createIdentityWeightTexture()
+             val accumulatedWeightScale = maxSabreAccumulatedWeight(frames.size)
+             val normalSupport27024=createNoiseSupport27024(Iris27020SabreAuxiliaryShaders.normalSupport27024)
+-            // Validated temporal variance supersedes the single-frame spatial fit. Keep the
+-            // entire 27024 fallback (including its conservative floor) if no correction qualifies.
+-            val empiricalReference27024=if(calibratedNoise27025==null)
+-                referenceNoiseFloor27024(referenceExtracted,zeroFlow,referenceCalibration.blackLevels,
+-                    normalNoise27025,extractedWidth,extractedHeight) else null
++            // Keep the 27024 propagated chroma floor even after a valid temporal correction.
++            // noiseFrame27024 takes a coefficient-wise maximum, not a second multiplication.
++            val empiricalReference27024=referenceNoiseFloor27024(referenceExtracted,zeroFlow,referenceCalibration.blackLevels,
++                    normalNoise27025,extractedWidth,extractedHeight)
+             val referenceNoiseFrame27024=noiseFrame27024(referenceCalibration,empiricalReference27024,1f)
+             noiseFrames.add(referenceNoiseFrame27024)
+             renderSabreMerge(
+@@ -2275,7 +2282,11 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 val exposureScale = (
+                     referenceExposure / validExposureProduct(frame.exposureProduct)
+                     ).toFloat().coerceIn(MIN_EXPOSURE_SCALE, MAX_EXPOSURE_SCALE)
+-                val calibration = calibrationForFrame(frame, exposureScale, kernelTuning, calibratedNoise27025)
++                val correction = noiseCalibration27026.takeIf {
++                    frame.sensitivityIso == frames.first().sensitivityIso && frame.exposureTimeNs == frames.first().exposureTimeNs
++                }
++                val calibration = calibrationForFrame(frame, exposureScale, kernelTuning,
++                    correctedNoise27026(resolvedNoiseModels[index], correction))
+                 val sameExposure27024=frame.sensitivityIso==frames.first().sensitivityIso&&frame.exposureTimeNs==frames.first().exposureTimeNs
+                 val noiseFrame27024=noiseFrame27024(calibration,empiricalReference27024.takeIf{sameExposure27024},exposureScale)
+                 noiseFrames.add(noiseFrame27024)
+@@ -2623,7 +2634,11 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+             val lensShadingTexture = createLensShadingTexture()
+             if(scene27020!=accumulatedColor){
+                 detachRenderTargets()
+-                releaseTexturesFromExcept(0,intArrayOf(scene27020,evidence27020,shortScene27020,lensShadingTexture))
++                val retainedSupport27026 = normalSupport27024?.takeIf {
++                    noiseCalibration27026?.corrected == true && gainCount27020 == 0 &&
++                        !it.failed && it.frames == frames.size
++                }?.current ?: intArrayOf()
++                releaseTexturesFromExcept(0,intArrayOf(scene27020,evidence27020,shortScene27020,lensShadingTexture) + retainedSupport27026)
+             }
+             val fullOutput = MgcSpatialRgbRect(0, 0, width, height)
+             val fullOutputTile = MgcSpatialRgbTile(index = 0, outputCore = fullOutput)
+@@ -2634,6 +2649,12 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+             val resolvedRgb = outputAssembler.normalizationTargetTexture()
+             val resolveStartNs = System.nanoTime()
+             val normalResolveStart27020 = textures.size
++            val resolveSupport27026 = normalSupport27024?.takeIf {
++                noiseCalibration27026?.corrected == true && gainCount27020 == 0 &&
++                    !it.failed && it.frames == frames.size && it.current.all { texture -> texture in textures }
++            }
++            PLog.i(SABRE_TAG, "27026 reconstruction adaptive=${resolveSupport27026 != null} frames=${frames.size}")
++            DngCaptureDiagnostics.put("noise27026.reconstruction", resolveSupport27026 != null)
+             renderSabreResolve(
+                 accumulatedColor = scene27020,
+                 lensShadingTexture = lensShadingTexture,
+@@ -2642,6 +2663,8 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 demosaicBlendBias = SABRE_DEMOSAIC_BLEND_END / demosaicBlendRange,
+                 demosaicQuantizationScale =
+                     demosaicWhiteLevel * sabreResolveParameters.demosaicSharpness,
++                adaptiveSupport27026 = resolveSupport27026,
++                normalFrameCount27026 = frames.size,
+             )
+             PLog.i(
+                 SABRE_TAG,
+@@ -3259,6 +3282,8 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+         demosaicBlendScale: Float,
+         demosaicBlendBias: Float,
+         demosaicQuantizationScale: Float,
++        adaptiveSupport27026: SabreNoiseSupport27024? = null,
++        normalFrameCount27026: Int = 1,
+     ) {
+         require(demosaicQuantizationScale.isFinite() && demosaicQuantizationScale > 0f)
+         require(sabreResolveFinalGains.all { it.isFinite() && it > 0f })
+@@ -3306,6 +3331,12 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+         uniform1f(program, "uBlendScale", demosaicBlendScale)
+         uniform1f(program, "uInverseQuantizationScale", 1f / demosaicQuantizationScale)
+         uniform3f(program, "uFinalGains", gains[0], gains[1], gains[2])
++        uniform1i(program, "uAdaptive27026", if (adaptiveSupport27026 != null) 1 else 0)
++        uniform1f(program, "uNormalFrames27026", normalFrameCount27026.toFloat())
++        // Even disabled sampler uniforms are bound to legal, non-conflicting sampler units.
++        bindTexture(program, "uWeights27026", 4, adaptiveSupport27026?.current?.get(0) ?: accumulatedColor)
++        bindTexture(program, "uRead27026", 5, adaptiveSupport27026?.current?.get(1) ?: accumulatedColor)
++        bindTexture(program, "uShot27026", 6, adaptiveSupport27026?.current?.get(2) ?: accumulatedColor)
+         draw(program, width, height, intArrayOf(output))
+         checkGlError("MGC Sabre Resolve")
+     }
+@@ -3922,57 +3953,62 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+ 
+     /** Only measured, identical NORMAL exposure groups qualify. No correction is carried
+      * across ISO, exposure, lens, capture or any independently qualified HDR auxiliary frame. */
+-    private fun calibrateNormalNoise27025(
+-        frames: List<RawStackFrame>, models: List<ResolvedRawNoiseModel>,
+-    ): RawNoiseModel? {
+-        fun keep(reason:String):RawNoiseModel? {
+-            PLog.i(SABRE_TAG,"27025 burst noise mode=profile_kept reason=$reason")
+-            DngCaptureDiagnostics.put("noise27025.mode","profile_kept")
+-            DngCaptureDiagnostics.put("noise27025.reason",reason)
++    private fun correctedNoise27026(model: ResolvedRawNoiseModel,
++        measurement: Iris27026NoiseCalibration.Result?): RawNoiseModel? {
++        if (measurement == null || !measurement.corrected || model.source != RawNoiseModelSource.CAMERA2_PER_FRAME) return null
++        val shot = model.model.normalizedShotNoiseForShader(cfaPattern)
++        val read = model.model.normalizedReadNoiseForShader(cfaPattern)
++        return RawNoiseModel.fromCanonicalBayerChannels(
++            FloatArray(4) { shot[it] * measurement.primary.toFloat() },
++            FloatArray(4) { read[it] * (measurement.primary * measurement.readBoost).toFloat() })
++    }
++
++    /** Two independent, same-exposure NORMAL frames; no six-frame or four-phase fit.
++     * Match only physical domains required by the variance equation. Flat-block and HH
++     * evidence decide the uplift. All other frames retain their own metadata coefficients.
++     */
++    private fun calibrateNormalNoise27026(frames: List<RawStackFrame>,
++        models: List<ResolvedRawNoiseModel>): Iris27026NoiseCalibration.Result? {
++        fun keep(reason: String): Iris27026NoiseCalibration.Result? {
++            PLog.i(SABRE_TAG, "27026 noise profile_kept reason=$reason")
++            DngCaptureDiagnostics.put("noise27026.reason", reason)
+             return null
+         }
+-        if (noiseProfileSelection !is RawNoiseProfileSelection.Camera2 || frames.size < 6 ||
+-            models.size != frames.size || models.any { it.source != RawNoiseModelSource.CAMERA2_PER_FRAME }) return keep("ineligible_profile_or_count")
++        if (noiseProfileSelection !is RawNoiseProfileSelection.Camera2 || frames.size < 2 ||
++            models.size != frames.size || models.first().source != RawNoiseModelSource.CAMERA2_PER_FRAME)
++            return keep("ineligible_reference_or_count")
+         val ref = frames.first()
+-        val original = models.first().model
+-        val pairs = original.canonicalChannelPairs(cfaPattern)
+-        if (ref.exposureTimeNs <= 0L || ref.sensitivityIso <= 0 ||
+-            !ref.exposureProduct.isFinite() || ref.exposureProduct <= 0.0 ||
+-            frames.map { it.sensorTimestampNs }.toSet().size != frames.size ||
+-            frames.any { it.sensorTimestampNs <= 0L || it.role != RawBurstFrameRole.NORMAL ||
+-                it.sensitivityIso != ref.sensitivityIso || it.exposureTimeNs != ref.exposureTimeNs ||
+-                it.exposureProduct != ref.exposureProduct || it.image.width != ref.image.width ||
+-                it.image.height != ref.image.height || it.lensState == 1 ||
+-                (ref.focusDistanceDiopters.isFinite() != it.focusDistanceDiopters.isFinite()) ||
+-                (ref.focusDistanceDiopters.isFinite() && kotlin.math.abs(it.focusDistanceDiopters-ref.focusDistanceDiopters) > .03f) } ||
+-            models.any { !it.model.canonicalChannelPairs(cfaPattern).contentEquals(pairs) }) return keep("incompatible_normal_metadata")
+-        val start = System.nanoTime()
++        if (ref.sensitivityIso <= 0 || ref.exposureTimeNs <= 0L || ref.sensorTimestampNs <= 0L ||
++            ref.role != RawBurstFrameRole.NORMAL || !ref.exposureProduct.isFinite() || ref.exposureProduct <= 0.0)
++            return keep("invalid_reference_metadata")
++        val alt = frames.drop(1).firstOrNull {
++            it.role == RawBurstFrameRole.NORMAL && it.sensitivityIso == ref.sensitivityIso &&
++                it.exposureTimeNs == ref.exposureTimeNs && it.sensorTimestampNs > 0L &&
++                it.sensorTimestampNs != ref.sensorTimestampNs && it.image.width == ref.image.width &&
++                it.image.height == ref.image.height
++        } ?: return keep("no_compatible_normal_pair")
++        val green = canonicalChannelAtPhase(if (cfaPattern == 0 || cfaPattern == 3) 1 else 0)
++        val model = models.first().model
++        val shot = model.normalizedShotNoiseForShader(cfaPattern)[green].toDouble()
++        val read = model.normalizedReadNoiseForShader(cfaPattern)[green].toDouble()
++        if (shot <= 0.0 || read <= 0.0) return keep("invalid_green_model")
+         return try {
+-            // Spread independent pairs over the captured burst. Read only sparse RAW16 regions;
+-            // SafeImage leases remain owned by the existing merge, with no extra frame copies.
+-            val chosen = (0..5).map { frames[it*(frames.size-1)/5] }
+-            val planes = chosen.map { frame ->
+-                val plane = frame.image.planes.single()
+-                if (plane.pixelStride != RAW_BYTES_PER_PIXEL) return keep("unsupported_raw_stride")
+-                Iris27025BurstNoiseCalibration.Plane(plane.buffer, plane.rowStride, canonicalBlackLevelForFrame(frame))
+-            }
+-            val estimate = Iris27025BurstNoiseCalibration.estimate(planes,sourceBounds.left,sourceBounds.top,
+-                width,height,cfaPattern,sensorWhiteLevel,original.normalizedShotNoiseForShader(cfaPattern),
+-                original.normalizedReadNoiseForShader(cfaPattern))
+-            PLog.i(SABRE_TAG,"27025 burst noise mode=${if(estimate==null) "profile_kept" else "validated_uplift"} " +
+-                "iso=${ref.sensitivityIso} elapsed=${elapsedMs(start)}ms samples=${estimate?.samples?.contentToString()} " +
+-                "old=${pairs.contentToString()} shot=${estimate?.shot?.contentToString()} read=${estimate?.read?.contentToString()} " +
+-                "phases=${estimate?.modes}")
+-            DngCaptureDiagnostics.put("noise27025.mode",if(estimate==null) "profile_kept" else "validated_uplift")
+-            DngCaptureDiagnostics.put("noise27025.reason",if(estimate==null) "no_validated_uplift" else "independent_temporal_fit")
+-            DngCaptureDiagnostics.put("noise27025.original",pairs.contentToString())
+-            DngCaptureDiagnostics.put("noise27025.shot",estimate?.shot?.contentToString())
+-            DngCaptureDiagnostics.put("noise27025.read",estimate?.read?.contentToString())
+-            DngCaptureDiagnostics.put("noise27025.samples",estimate?.samples?.contentToString())
+-            estimate?.let { RawNoiseModel.fromCanonicalBayerChannels(it.shot,it.read) }
++            val a = ref.image.planes.single(); val b = alt.image.planes.single()
++            if (a.pixelStride != RAW_BYTES_PER_PIXEL || b.pixelStride != RAW_BYTES_PER_PIXEL)
++                return keep("unsupported_raw_stride")
++            val start = System.nanoTime()
++            val measured = Iris27026NoiseCalibration.measure(
++                Iris27026NoiseCalibration.Plane(a.buffer, a.rowStride, canonicalBlackLevelForFrame(ref)[green]),
++                Iris27026NoiseCalibration.Plane(b.buffer, b.rowStride, canonicalBlackLevelForFrame(alt)[green]),
++                sourceBounds.left, sourceBounds.top, width, height, cfaPattern, sensorWhiteLevel)
++            val result = Iris27026NoiseCalibration.decide(measured, shot, read)
++            PLog.i(SABRE_TAG, "27026 noise pair=${ref.frameNumber}/${alt.frameNumber} iso=${ref.sensitivityIso} " +
++                "elapsed=${elapsedMs(start)}ms result=$result")
++            DngCaptureDiagnostics.put("noise27026.result", result.toString())
++            result
+         } catch (failure: Exception) {
+-            PLog.w(SABRE_TAG,"27025 RAW noise calibration unavailable; original profile retained: ${failure.message}")
+-            keep("calibration_unavailable")
++            PLog.w(SABRE_TAG, "27026 RAW noise measurement unavailable: ${failure.message}")
++            keep("measurement_unavailable")
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcSabreResolveShaders.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcSabreResolveShaders.kt
+index c2fa488ad1b5ff2e763e694acecc6e7ac395ae81..971096d3bff29afdc9972cdd770a19f25501ab78 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcSabreResolveShaders.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcSabreResolveShaders.kt
+@@ -48,6 +48,11 @@ internal object Iris26998GlesMgcSabreResolveShaders {
+         uniform float uBlendScale;
+         uniform float uInverseQuantizationScale;
+         uniform vec3 uFinalGains;
++        uniform bool uAdaptive27026;
++        uniform float uNormalFrames27026;
++        uniform highp sampler2D uWeights27026;
++        uniform highp sampler2D uRead27026;
++        uniform highp sampler2D uShot27026;
+         // RGGB gains of the lens shading map; a 1x1 map of ones when the capture has none.
+         uniform highp sampler2D uLensShading;
+         layout(location = 0) out highp uvec4 oResolved;
+@@ -60,6 +65,73 @@ internal object Iris26998GlesMgcSabreResolveShaders {
+ 
+         ${sabreChromaOps.prependIndent("        ").trimStart()}
+ 
++        // Iris adaptation of noise-adaptive merged-luma reconstruction. Support is the
++        // measured green effective-frame count (sum(w)^2/sum(w^2)), not planned count.
++        // Propagated coefficients are in camera RGB; undo the calculation WB and account
++        // for shading before evaluating variance in Resolve's balanced luminance domain.
++        vec4 supportAt27026(ivec2 q, vec3 sensor, vec3 balance) {
++            vec4 w = texelFetch(uWeights27026, q, 0);
++            if (w.g <= 1e-7 || w.a <= 1e-12 || any(lessThanEqual(w.rgb, vec3(1e-7)))) return vec4(0.0);
++            vec3 d = max(w.rgb*w.rgb, vec3(1e-20));
++            vec3 rd = texelFetch(uRead27026, q, 0).rgb/d;
++            vec3 sh = texelFetch(uShot27026, q, 0).rgb/d;
++            vec3 coeff = vec3(1742.0, 5859.0, 591.0)/8192.0 * balance;
++            float variance = dot(coeff*coeff, max(rd + sh*max(sensor,vec3(0.0)),vec3(0.0)));
++            float n = clamp(w.g*w.g/w.a, 1.0, uNormalFrames27026);
++            if (isnan(variance) || isinf(variance) || variance <= 0.0) return vec4(0.0);
++            return vec4(n, variance, 0.0, 1.0);
++        }
++        float mergedY27026(ivec2 p) {
++            p = clamp(p,ivec2(0),uImageSize-1);
++            vec3 rgb = max(texelFetch(uAccumulated,p,0).rgb,vec3(0.0));
++            vec4 ls = texture(uLensShading,(vec2(p)+0.5)/vec2(uImageSize));
++            return dot(rgb*vec3(ls.r,0.5*(ls.g+ls.b),ls.a),vec3(1742.0,5859.0,591.0)/8192.0);
++        }
++        float adaptiveY27026(ivec2 p, vec4 color, vec4 shading, float y, float mergedY) {
++            // Never affect clipped/highlight pixels, black or a missing support texture.
++            if (!uAdaptive27026 || mergedY <= 0.0 || y <= 0.0 || max(max(color.r,color.g),color.b) >= 0.95) return y;
++            ivec2 size = textureSize(uWeights27026,0);
++            vec2 g = (vec2(p)+0.5)*vec2(size)/vec2(uImageSize)-0.5;
++            ivec2 q = ivec2(floor(g)); vec2 f = fract(g);
++            vec3 sensor = max(color.rgb*uFinalGains,vec3(0.0));
++            vec3 balance = vec3(shading.r,0.5*(shading.g+shading.b),shading.a)/uFinalGains;
++            vec4 stat = vec4(0.0);
++            for(int j=0;j<2;++j) for(int i=0;i<2;++i) {
++                float weight = (i==0?1.0-f.x:f.x)*(j==0?1.0-f.y:f.y);
++                stat += weight*supportAt27026(clamp(q+ivec2(i,j),ivec2(0),size-1),sensor,balance);
++            }
++            if(stat.w < 0.999 || stat.y <= 0.0) return y;
++            // Limit sparse-grid support with local coverage. No filtering at full support.
++            float n = min(stat.x,clamp(color.a*uNormalFrames27026,1.0,uNormalFrames27026));
++            float blurry = clamp(1.25-0.25*n,0.0,1.0);
++            float fallbackWeight = clamp(1.0-(n-1.0)/max(1.0,uNormalFrames27026*0.70),0.0,1.0);
++            float need = max(blurry,fallbackWeight);
++            if(need <= 0.0) return y;
++            // Use the recovered 3x3 symmetric-pair form, but retain a one-sided edge veto
++            // in Iris's different RGB domain to avoid averaging opposite high-contrast edges.
++            float variance = stat.y;
++            float sigma = sqrt(variance);
++            float key = mix(mergedY,(mergedY+mergedY27026(p+ivec2(-1,-1))+
++                mergedY27026(p+ivec2(1,-1))+mergedY27026(p+ivec2(-1,1))+
++                mergedY27026(p+ivec2(1,1)))*0.2,blurry);
++            float inv = 0.5/(max(variance*0.4,1e-12)*0.69314718056);
++            float total = mergedY*0.25; float totalW = 0.25;
++            for(int j=-1;j<=0;++j) for(int i=-1;i<=1;++i) {
++                if(j==0 && i!=1) continue;
++                ivec2 offset = ivec2(i,j);
++                float a = mergedY27026(p+offset); float b = mergedY27026(p-offset);
++                float delta = (a+b)*0.5-key;
++                float edge = max(abs(a-mergedY),abs(b-mergedY));
++                float safeWeight = 1.0-smoothstep(3.0*sigma,5.0*sigma,edge);
++                float weight = (i==0||j==0?0.125:0.0625)*exp2(-delta*delta*inv)*safeWeight;
++                total += (a+b)*weight; totalW += 2.0*weight;
++            }
++            float filtered = total/max(totalW,1e-6);
++            // Preserve the original Resolve's chromaticity and neutral-edge repair. The
++            // correction is luminance-only, continuous, and bounded by measured noise.
++            float deltaY = clamp(filtered-mergedY,-2.0*sigma,2.0*sigma);
++            return max(0.0,y+deltaY*(0.8*need));
++        }
+ 
+         void main() {
+             ivec2 site = ivec2(gl_FragCoord.xy);
+@@ -84,6 +156,7 @@ internal object Iris26998GlesMgcSabreResolveShaders {
+             float nativeY = dot(demosaiced, luma);
+             float accumulatedY = dot(accumulated, luma);
+             float y = mix(accumulatedY, nativeY, weight);
++            y = adaptiveY27026(source, color, shading, y, accumulatedY);
+             // Iris 27019: protect a neutral edge only when the co-sited merged RGB
+             // independently supports the same near-neutral chromaticity throughout
+             // its immediate neighbourhood. The continuous donor resolve can invent
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27026NoiseCalibration.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27026NoiseCalibration.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..b56acd2daa32a3595ad6e0a087c16fa46b457657
+--- /dev/null
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27026NoiseCalibration.kt
+@@ -0,0 +1,83 @@
++package com.hinnka.mycamera.processor.experimentc.original129.processor
++
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import kotlin.math.min
++import kotlin.math.max
++
++/** Capture-local temporal/diagonal-HH variance measurement in the original sensor domain.
++ * The reference and alternate must be compatible NORMAL frames. Blocks are 64x64 RAW
++ * pixels, sampled on the first-row green phase. No spatial resampling or WB is applied.
++ * The original per-channel Camera2 coefficients retain their relative calibration.
++ */
++internal object Iris27026NoiseCalibration {
++    data class Plane(val buffer: ByteBuffer, val rowStride: Int, val black: Float)
++    data class Block(val mean: Double, val spatial: Double, val temporal: Double, val hh: Double)
++    data class Result(val validBlocks: Int, val flatBlocks: Int, val hhBlocks: Int,
++        val darkBlocks: Int, val medianRatio: Double?, val hhP15: Double?, val primary: Double,
++        val darkMean: Double?, val darkRatio: Double?, val readBoost: Double) {
++        val corrected: Boolean get() = primary > 1.0 || readBoost > 1.0
++    }
++
++    fun measure(a: Plane, b: Plane, left: Int, top: Int, width: Int, height: Int,
++                cfa: Int, white: Float, scaleB: Double = 1.0): List<Block> {
++        require(cfa in 0..3 && left >= 0 && top >= 0 && width >= 64 && height >= 64)
++        require((left and 1) == 0 && (top and 1) == 0)
++        require(a.black.isFinite() && b.black.isFinite() && white.isFinite() && white > max(a.black,b.black))
++        require(scaleB.isFinite() && scaleB > 0.0)
++        val aa = a.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
++        val bb = b.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
++        val pa = aa.position(); val pb = bb.position()
++        require(a.rowStride.toLong() >= (left.toLong()+width)*2L && b.rowStride.toLong() >= (left.toLong()+width)*2L)
++        require(pa.toLong()+(top.toLong()+height-1)*a.rowStride+(left.toLong()+width)*2 <= aa.limit())
++        require(pb.toLong()+(top.toLong()+height-1)*b.rowStride+(left.toLong()+width)*2 <= bb.limit())
++        val ia = 1.0/(white-a.black); val ib = 1.0/(white-b.black)
++        val phase = if(cfa==0 || cfa==3) 1 else 0
++        val result = ArrayList<Block>((width/64)*(height/64))
++        for(by in 0 until height/64) for(bx in 0 until width/64) {
++            var count=0; var mean=0.0; var diffMean=0.0; var ss=0.0; var ds=0.0; var hh=0.0; var clipped=false
++            // Welford accumulators avoid cancellation in the same population-variance equation.
++            for(y in 0 until 32 step 2) for(x in 0 until 32 step 2) {
++                var h=0.0
++                for(j in 0..1) for(i in 0..1) {
++                    val sy=top+by*64+2*(y+j); val sx=left+bx*64+2*(x+i)+phase
++                    val va=((aa.getShort(pa+sy*a.rowStride+2*sx).toInt() and 0xffff)-a.black)*ia
++                    val vb=((bb.getShort(pb+sy*b.rowStride+2*sx).toInt() and 0xffff)-b.black)*ib
++                    if(va>=.9 || vb>=.9) clipped=true
++                    val delta=va-vb*scaleB
++                    count++
++                    val v=va-mean; mean+=v/count; ss+=v*(va-mean)
++                    val d=delta-diffMean; diffMean+=d/count; ds+=d*(delta-diffMean)
++                    h+=if(i==j) va else -va
++                }
++                hh+=.25*h*h
++            }
++            if(!clipped) result.add(Block(mean,max(0.0,ss/1024),max(0.0,.5*ds/1024),hh/256))
++        }
++        return result
++    }
++
++    private fun quantile(v: List<Double>, q: Double): Double? = if(v.isEmpty()) null else v.sorted()[(v.size*q).toInt().coerceIn(0,v.lastIndex)]
++
++    /** Valid Camera2 profile path. No fixed lens or ISO multiplier; the scalar cap is the
++     * recovered native decision, not a target. Dark read noise is independent of primary uplift.
++     * Invalid-profile fallback and special long-auxiliary calibration are deliberately outside
++     * this NORMAL-only routine. */
++    fun decide(blocks: List<Block>, shot: Double, read: Double): Result {
++        require(shot.isFinite() && read.isFinite() && shot>0.0 && read>0.0)
++        val valid=blocks.filter{it.mean>0.0 && it.mean.isFinite() && it.spatial.isFinite() && it.temporal.isFinite() && it.hh.isFinite()}
++        fun variance(b:Block)=shot*b.mean+read
++        val flat=valid.filter{it.temporal>0.0 && it.spatial<=1.5*it.temporal}
++        val light=flat.filter{it.mean>.002}
++        val hf=valid.filter{it.mean>.002 && it.hh>0.0}
++        val r=if(light.size>=100) quantile(light.map{it.temporal/variance(it)},.5) else null
++        val h=if(hf.size>=100) quantile(hf.map{it.hh/variance(it)},.15) else null
++        val e=if(r==null)null else if(h==null)r else min(r,h)
++        val k=if(r!=null && e!=null && e>=1.5 && r<=if(h!=null)25.0 else 6.0) min(e,4.0) else 1.0
++        val dark=flat.filter{it.mean<=.002}
++        val dm=if(dark.size>=50) quantile(dark.map{it.mean},.5) else null
++        val dr=if(dark.size>=50) quantile(dark.map{it.temporal/variance(it)},.5) else null
++        val boost=if(dm!=null && dr!=null) (((shot*dm+read)*dr-shot*dm*k)/(read*k)).coerceIn(1.0,16.0) else 1.0
++        return Result(valid.size,light.size,hf.size,dark.size,r,h,k,dm,dr,boost)
++    }
++}
+diff --git a/app/version.properties b/app/version.properties
+index d1c67422b69e6be5b6206ce56bb1b1a1372f8a51..693e33b74a1312e185b472ce1ab207f750dd3676 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727025
+-VERSION_BUILD=27025
++VERSION_NAME=0.9727026
++VERSION_BUILD=27026
