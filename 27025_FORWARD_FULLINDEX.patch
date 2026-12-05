@@ -1,0 +1,345 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+index 33a6694923b328c6111f3fca6b5a0b1c2e612934..6eaaebc512d583c70a8c1d296a8a6f90d6a802f4 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+@@ -2096,10 +2096,13 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+         val originalThreadPriority = GlesGpuScheduler.lowerCurrentThreadPriority(SABRE_TAG)
+         val processStartNs = System.nanoTime()
+         return try {
++            // Capture-local authority established before any noise-dependent processing.
++            val calibratedNoise27025 = calibrateNormalNoise27025(frames, resolvedNoiseModels)
++            val normalNoise27025 = calibratedNoise27025 ?: resolvedNoiseModels.first().model
+             if (useCurrentGlContext) attachCurrentEgl() else initEgl()
+             ensureGles3()
+             initSabrePrograms()
+-            beginHotPixelSuppression(frames.first(), resolvedNoiseModels.first().model)
++            beginHotPixelSuppression(frames.first(), normalNoise27025)
+             renderFbo = createFramebuffer()
+             applyRawRenderState()
+ 
+@@ -2176,6 +2179,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 frame = frames.first(),
+                 image = images.first(),
+                 frameCount = frames.size,
++                noiseOverride27025 = calibratedNoise27025,
+             )
+             val sabreKernelParameters = MgcSabreKernelTuning.build(
+                 referenceSnr = kernelTuning.referenceSnr,
+@@ -2191,6 +2195,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 frame = frames.first(),
+                 exposureScale = 1f,
+                 kernelTuning = kernelTuning,
++                noiseOverride27020 = calibratedNoise27025,
+             )
+             val noiseFrames = arrayListOf<MgcSabreMergedNoiseModel.Frame>()
+             PLog.i(
+@@ -2241,8 +2246,11 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+             val identityWeight = createIdentityWeightTexture()
+             val accumulatedWeightScale = maxSabreAccumulatedWeight(frames.size)
+             val normalSupport27024=createNoiseSupport27024(Iris27020SabreAuxiliaryShaders.normalSupport27024)
+-            val empiricalReference27024=referenceNoiseFloor27024(referenceExtracted,zeroFlow,referenceCalibration.blackLevels,
+-                resolvedNoiseModels.first().model,extractedWidth,extractedHeight)
++            // Validated temporal variance supersedes the single-frame spatial fit. Keep the
++            // entire 27024 fallback (including its conservative floor) if no correction qualifies.
++            val empiricalReference27024=if(calibratedNoise27025==null)
++                referenceNoiseFloor27024(referenceExtracted,zeroFlow,referenceCalibration.blackLevels,
++                    normalNoise27025,extractedWidth,extractedHeight) else null
+             val referenceNoiseFrame27024=noiseFrame27024(referenceCalibration,empiricalReference27024,1f)
+             noiseFrames.add(referenceNoiseFrame27024)
+             renderSabreMerge(
+@@ -2267,7 +2275,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 val exposureScale = (
+                     referenceExposure / validExposureProduct(frame.exposureProduct)
+                     ).toFloat().coerceIn(MIN_EXPOSURE_SCALE, MAX_EXPOSURE_SCALE)
+-                val calibration = calibrationForFrame(frame, exposureScale, kernelTuning)
++                val calibration = calibrationForFrame(frame, exposureScale, kernelTuning, calibratedNoise27025)
+                 val sameExposure27024=frame.sensitivityIso==frames.first().sensitivityIso&&frame.exposureTimeNs==frames.first().exposureTimeNs
+                 val noiseFrame27024=noiseFrame27024(calibration,empiricalReference27024.takeIf{sameExposure27024},exposureScale)
+                 noiseFrames.add(noiseFrame27024)
+@@ -2381,10 +2389,12 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+             var shortCoverage27021=0.0
+             val decisions27021=mutableListOf<String>()
+             val optionalStart27020 = textures.size
+-            val refActualNoise = frames.first().channelNoiseProfile?.let(RawNoiseModel::fromCamera2NoiseProfile)
++            val refActualNoiseOriginal27025 = frames.first().channelNoiseProfile?.let(RawNoiseModel::fromCamera2NoiseProfile)
++            val refActualNoiseValid27025 = refActualNoiseOriginal27025?.hasValidCamera2Profile == true
++            val refActualNoise = if(refActualNoiseValid27025) calibratedNoise27025 ?: refActualNoiseOriginal27025 else refActualNoiseOriginal27025
+             // Bound additional full-size RGBA16F/RG16F storage. Never enable on non-native RGB output.
+             if (optional.isNotEmpty() && exportGpuLinearRgbSource && gpuLinearRgbStorage == GpuLinearRgbStorage.RGBA16F &&
+-                width.toLong() * height <= 13_000_000L && refActualNoise?.hasValidCamera2Profile == true) {
++                width.toLong() * height <= 13_000_000L && refActualNoiseValid27025 && refActualNoise != null) {
+                 try {
+                 val refActual = calibrationForFrame(frames.first(), 1f, kernelTuning, refActualNoise)
+                 val shadow = IntArray(2)
+@@ -3910,10 +3920,67 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+         }
+     }
+ 
++    /** Only measured, identical NORMAL exposure groups qualify. No correction is carried
++     * across ISO, exposure, lens, capture or any independently qualified HDR auxiliary frame. */
++    private fun calibrateNormalNoise27025(
++        frames: List<RawStackFrame>, models: List<ResolvedRawNoiseModel>,
++    ): RawNoiseModel? {
++        fun keep(reason:String):RawNoiseModel? {
++            PLog.i(SABRE_TAG,"27025 burst noise mode=profile_kept reason=$reason")
++            DngCaptureDiagnostics.put("noise27025.mode","profile_kept")
++            DngCaptureDiagnostics.put("noise27025.reason",reason)
++            return null
++        }
++        if (noiseProfileSelection !is RawNoiseProfileSelection.Camera2 || frames.size < 6 ||
++            models.size != frames.size || models.any { it.source != RawNoiseModelSource.CAMERA2_PER_FRAME }) return keep("ineligible_profile_or_count")
++        val ref = frames.first()
++        val original = models.first().model
++        val pairs = original.canonicalChannelPairs(cfaPattern)
++        if (ref.exposureTimeNs <= 0L || ref.sensitivityIso <= 0 ||
++            !ref.exposureProduct.isFinite() || ref.exposureProduct <= 0.0 ||
++            frames.map { it.sensorTimestampNs }.toSet().size != frames.size ||
++            frames.any { it.sensorTimestampNs <= 0L || it.role != RawBurstFrameRole.NORMAL ||
++                it.sensitivityIso != ref.sensitivityIso || it.exposureTimeNs != ref.exposureTimeNs ||
++                it.exposureProduct != ref.exposureProduct || it.image.width != ref.image.width ||
++                it.image.height != ref.image.height || it.lensState == 1 ||
++                (ref.focusDistanceDiopters.isFinite() != it.focusDistanceDiopters.isFinite()) ||
++                (ref.focusDistanceDiopters.isFinite() && kotlin.math.abs(it.focusDistanceDiopters-ref.focusDistanceDiopters) > .03f) } ||
++            models.any { !it.model.canonicalChannelPairs(cfaPattern).contentEquals(pairs) }) return keep("incompatible_normal_metadata")
++        val start = System.nanoTime()
++        return try {
++            // Spread independent pairs over the captured burst. Read only sparse RAW16 regions;
++            // SafeImage leases remain owned by the existing merge, with no extra frame copies.
++            val chosen = (0..5).map { frames[it*(frames.size-1)/5] }
++            val planes = chosen.map { frame ->
++                val plane = frame.image.planes.single()
++                if (plane.pixelStride != RAW_BYTES_PER_PIXEL) return keep("unsupported_raw_stride")
++                Iris27025BurstNoiseCalibration.Plane(plane.buffer, plane.rowStride, canonicalBlackLevelForFrame(frame))
++            }
++            val estimate = Iris27025BurstNoiseCalibration.estimate(planes,sourceBounds.left,sourceBounds.top,
++                width,height,cfaPattern,sensorWhiteLevel,original.normalizedShotNoiseForShader(cfaPattern),
++                original.normalizedReadNoiseForShader(cfaPattern))
++            PLog.i(SABRE_TAG,"27025 burst noise mode=${if(estimate==null) "profile_kept" else "validated_uplift"} " +
++                "iso=${ref.sensitivityIso} elapsed=${elapsedMs(start)}ms samples=${estimate?.samples?.contentToString()} " +
++                "old=${pairs.contentToString()} shot=${estimate?.shot?.contentToString()} read=${estimate?.read?.contentToString()} " +
++                "phases=${estimate?.modes}")
++            DngCaptureDiagnostics.put("noise27025.mode",if(estimate==null) "profile_kept" else "validated_uplift")
++            DngCaptureDiagnostics.put("noise27025.reason",if(estimate==null) "no_validated_uplift" else "independent_temporal_fit")
++            DngCaptureDiagnostics.put("noise27025.original",pairs.contentToString())
++            DngCaptureDiagnostics.put("noise27025.shot",estimate?.shot?.contentToString())
++            DngCaptureDiagnostics.put("noise27025.read",estimate?.read?.contentToString())
++            DngCaptureDiagnostics.put("noise27025.samples",estimate?.samples?.contentToString())
++            estimate?.let { RawNoiseModel.fromCanonicalBayerChannels(it.shot,it.read) }
++        } catch (failure: Exception) {
++            PLog.w(SABRE_TAG,"27025 RAW noise calibration unavailable; original profile retained: ${failure.message}")
++            keep("calibration_unavailable")
++        }
++    }
++
+     private fun createBayerKernelTuning(
+         frame: RawStackFrame,
+         image: SafeImage,
+         frameCount: Int,
++        noiseOverride27025: RawNoiseModel? = null,
+     ): BayerKernelTuning {
+         val measuredReferenceSignal = estimateReferenceGreenSignal(
+             image = image,
+@@ -3925,7 +3992,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+             measuredSignal = measuredReferenceSignal,
+             fallbackSignal = PhotonCoreImagingTuning.fusion.missingReferenceSignal,
+         )
+-        val noiseModel = noiseModelForFrame(frame)
++        val noiseModel = noiseOverride27025 ?: noiseModelForFrame(frame)
+         val shotNoise = noiseModel.normalizedShotNoiseForShader(cfaPattern)
+         val readNoise = noiseModel.normalizedReadNoiseForShader(cfaPattern)
+         val referenceNoiseVariance = noiseVarianceAtSignal(
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27025BurstNoiseCalibration.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27025BurstNoiseCalibration.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..9943281a2b6ac4e896e113bed7356fdf8171e456
+--- /dev/null
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27025BurstNoiseCalibration.kt
+@@ -0,0 +1,178 @@
++package com.hinnka.mycamera.processor.experimentc.original129.processor
++
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import kotlin.math.abs
++import kotlin.math.floor
++import kotlin.math.ln
++import kotlin.math.max
++import kotlin.math.sqrt
++
++/** Capture-local RAW code-domain variance calibration. No smoothing, resampling, gain-map
++ * changes, ISO profile substitution or persistence. Six independent same-exposure frames;
++ * two pairs / checkerboard half for estimation, a different pair / half for confirmation.
++ * Flat-region gates use temporal differences and cross-frame structure rather than assuming
++ * the supplied noise profile is correct. Only validated upward corrections are supported:
++ * an underestimated profile can reject useful samples, but an optimistic decrease is unsafe.
++ * All four phases must qualify. Ambiguous evidence leaves the complete original model intact.
++ */
++internal object Iris27025BurstNoiseCalibration {
++    internal data class Plane(val buffer: ByteBuffer, val rowStride: Int, val black: FloatArray)
++    internal data class Estimate(val shot: FloatArray, val read: FloatArray, val samples: IntArray,
++        val modes: List<String>)
++    private data class Sample(val signal: Double, val variance: Double)
++    private data class Bin(val signal: Double, val variance: Double, val count: Int)
++    private data class Coeff(val shot: Double, val read: Double)
++    private const val SIDE = 8
++    private const val N = SIDE * SIDE
++    private const val GRID_X = 32
++    private const val GRID_Y = 24
++    private const val MIN_PATCHES = 100
++
++    /** Canonical R, Gr, Gb, B input and output. Source crop must preserve Bayer phase. */
++    fun estimate(planes: List<Plane>, left: Int, top: Int, width: Int, height: Int,
++        cfa: Int, white: Float, shot: FloatArray, read: FloatArray): Estimate? {
++        if (planes.size != 6 || cfa !in 0..3 || left < 0 || top < 0 ||
++            (left or top or width or height) and 1 != 0 || width < GRID_X*SIDE*2 || height < GRID_Y*SIDE*2 ||
++            !white.isFinite() || white <= 0f || shot.size != 4 || read.size != 4 ||
++            shot.any { !it.isFinite() || it <= 0f } || read.any { !it.isFinite() || it <= 0f }) return null
++        val buffers = planes.map { it.buffer.duplicate().order(ByteOrder.nativeOrder()) }
++        for ((i,p) in planes.withIndex()) {
++            val end = buffers[i].position().toLong() + (top.toLong()+height-1)*p.rowStride + (left.toLong()+width)*2
++            if (p.rowStride.toLong() < (left.toLong()+width)*2 || end > buffers[i].limit() ||
++                p.black.size != 4 || p.black.any { !it.isFinite() || it < 0f || white-it < 64f }) return null
++        }
++        val canonical = when(cfa) {
++            1 -> intArrayOf(1,0,3,2); 2 -> intArrayOf(2,3,0,1)
++            3 -> intArrayOf(3,2,1,0); else -> intArrayOf(0,1,2,3)
++        }
++        val train = Array(4) { ArrayList<Sample>() }
++        val validation = Array(4) { ArrayList<Sample>() }
++        val data = Array(6) { DoubleArray(N) }
++        val means = DoubleArray(6)
++        val pairV = DoubleArray(3)
++        val centered = DoubleArray(N)
++        // Tile centers are distributed over the sensor, at the original sample coordinates.
++        // Never use a warped/interpolated or demosaiced image to estimate shot/read variance.
++        for (gy in 0 until GRID_Y) for (gx in 0 until GRID_X) {
++            val x0 = left + (((gx+0.5)*width/GRID_X).toInt()-SIDE).coerceIn(0,width-SIDE*2).and(-2)
++            val y0 = top + (((gy+0.5)*height/GRID_Y).toInt()-SIDE).coerceIn(0,height-SIDE*2).and(-2)
++            for (phase in 0..3) {
++                val ch = canonical[phase]
++                var clipped = false
++                for (f in 0..5) {
++                    val p=planes[f]; val buf=buffers[f]; val black=p.black[ch].toDouble()
++                    val scale=1.0/(white-black); var sum=0.0
++                    for (y in 0 until SIDE) for (x in 0 until SIDE) {
++                        val off=buf.position()+(y0+2*y+(phase shr 1))*p.rowStride+2*(x0+2*x+(phase and 1))
++                        val raw=buf.getShort(off).toInt() and 0xffff
++                        if(raw >= white-4f || raw <= 0) clipped=true
++                        val v=(raw-black)*scale
++                        data[f][y*SIDE+x]=v; sum+=v
++                    }
++                    means[f]=sum/N
++                }
++                if(clipped) continue
++                val signal=means.average()
++                if(signal !in 0.000244140625..0.5) continue
++                val predicted=shot[ch]*signal+read[ch]
++                val quant=1.0/(white-planes[0].black[ch])
++                // When quantization dominates, a sub-code variance fit is not identifiable.
++                if(predicted < quant*quant/3.0) continue
++                var good=true
++                for(k in 0..2) {
++                    val a=2*k; val b=a+1; val drift=means[a]-means[b]
++                    var sq=0.0; var peak=0.0
++                    for(j in 0 until N) {
++                        val d=data[a][j]-data[b][j]-drift
++                        centered[j]=d; sq+=d*d; peak=max(peak,abs(d))
++                    }
++                    val variance=sq/(2.0*(N-1))
++                    if(!variance.isFinite() || variance<=0 ||
++                        abs(drift)>4.0*sqrt(2.0*variance/N)+quant || peak>6.0*sqrt(2.0*variance)) {good=false;break}
++                    var h=0.0;var v=0.0
++                    for(y in 0 until SIDE) for(x in 0 until SIDE) {
++                        val j=y*SIDE+x
++                        if(x+1<SIDE)h+=centered[j]*centered[j+1]
++                        if(y+1<SIDE)v+=centered[j]*centered[j+SIDE]
++                    }
++                    // Reject correlated differences; they may be motion/texture or row noise.
++                    // Do not turn correlated structure into a larger white-noise tolerance.
++                    if(max(abs(h),abs(v))/(SIDE*(SIDE-1)*2.0*variance)>.40){good=false;break}
++                    pairV[k]=variance
++                }
++                if(!good) continue
++                val med=pairV.sorted()[1]
++                if(pairV.any { it<med*.4 || it>med*2.5 })continue
++                if(means.max()-means.min()>6.0*sqrt(med/N)+2*quant)continue
++                // Repeated spatial structure survives cross-covariance of independent frames;
++                // uncorrelated sensor noise does not. This rejects texture even when stationary.
++                val cov=DoubleArray(3)
++                val pairs=arrayOf(0 to 2,1 to 4,3 to 5)
++                for(k in 0..2){val (a,b)=pairs[k];var sum=0.0
++                    for(j in 0 until N)sum+=(data[a][j]-means[a])*(data[b][j]-means[b])
++                    cov[k]=sum/(N-1)
++                }
++                if(cov.sorted()[1]>.30*med || cov.max()>1.0*med)continue
++                if((gx+gy) and 1==0)train[ch].add(Sample((means[0]+means[1]+means[2]+means[3])/4,(pairV[0]+pairV[1])/2))
++                else validation[ch].add(Sample((means[4]+means[5])/2,pairV[2]))
++            }
++        }
++        val outS=shot.copyOf(); val outR=read.copyOf(); val modes=ArrayList<String>()
++        for(c in 0..3){
++            val a=bins(train[c]);val b=bins(validation[c]);if(a==null||b==null)return null
++            val old=Coeff(shot[c].toDouble(),read[c].toDouble())
++            val fitA=fit(a,old);val fitB=fit(b,old)
++            if(fitA==null||fitB==null)return null
++            val combined=Coeff((fitA.shot+fitB.shot)*.5,(fitA.read+fitB.read)*.5)
++            // Require agreement in the measured signal range, including a deep-shadow bin
++            // before an independently fitted read correction can affect the entire frame.
++            if(a.any { abs(ln(predict(fitA,it.signal)/predict(fitB,it.signal)))>.20 } ||
++                b.any { abs(ln(predict(fitA,it.signal)/predict(fitB,it.signal)))>.20 })return null
++            if(combined.shot<old.shot*.80||combined.read<old.read*.80)return null
++            val new=Coeff(if(fitA.shot>old.shot*1.30&&fitB.shot>old.shot*1.30)combined.shot else old.shot,
++                if(fitA.read>old.read*1.30&&fitB.read>old.read*1.30)combined.read else old.read)
++            if(new.shot>old.shot*8||new.read>old.read*8)return null
++            if(new==old){modes.add("phase$c:profile_consistent");continue}
++            if(abs(ln(fitA.shot/fitB.shot))>.25 || abs(ln(fitA.read/fitB.read))>.25)return null
++            // Each independently held-out set must favor the correction. No extrapolation
++            // into an unobserved regime with a free intercept or slope.
++            fun error(m:Coeff,t:List<Bin>)=t.map{abs(ln(it.variance/predict(m,it.signal)))}.average()
++            if(error(new,a)>error(old,a)*.65||error(new,b)>error(old,b)*.65 ||
++                a.any { abs(ln(it.variance/predict(new,it.signal)))>.30 } ||
++                b.any { abs(ln(it.variance/predict(new,it.signal)))>.30 })return null
++            outS[c]=new.shot.toFloat();outR[c]=new.read.toFloat()
++            modes.add("phase$c:validated_uplift")
++        }
++        if(outS.contentEquals(shot)&&outR.contentEquals(read))return null
++        return Estimate(outS,outR,IntArray(4){train[it].size+validation[it].size},modes)
++    }
++    private fun predict(c:Coeff,s:Double)=c.shot*s+c.read
++    private fun bins(samples:List<Sample>):List<Bin>? {
++        if(samples.size<MIN_PATCHES)return null
++        // Half-octave bins; robust patch medians limit outlier influence without assuming
++        // Camera2 is correct. Variance median's small chi-square bias is corrected.
++        val out=samples.groupBy{floor(ln(it.signal)/ln(2.0)*2).toInt()}.values.mapNotNull{g->
++            if(g.size<12)null else {
++                val sorted=g.map{it.variance}.sorted()
++                val mid=sorted[sorted.size/2]*1.011
++                Bin(g.map{it.signal}.average(),mid,g.size)
++            }
++        }.sortedBy{it.signal}
++        return out.takeIf{it.size>=5 && it.sumOf{b->b.count}>=MIN_PATCHES && it.last().signal/it.first().signal>=16}
++    }
++    private fun fit(b:List<Bin>,old:Coeff):Coeff? {
++        // Two independent coefficients require measured support near the read-dominated and
++        // shot-dominated ends. Otherwise retain the original model; do not extrapolate.
++        val lo=b.first().signal;val hi=b.last().signal
++        if(lo*old.shot>old.read*2||hi*old.shot<old.read*3)return null
++        var xx=0.0;var x=0.0;var w=0.0;var xy=0.0;var y=0.0
++        for(p in b){val weight=p.count/(p.variance*p.variance);xx+=weight*p.signal*p.signal
++            x+=weight*p.signal;w+=weight;xy+=weight*p.signal*p.variance;y+=weight*p.variance}
++        val det=xx*w-x*x
++        if(!det.isFinite()||det<=xx*w*.01)return null
++        val result=Coeff((xy*w-x*y)/det,(xx*y-x*xy)/det)
++        return result.takeIf{it.shot.isFinite()&&it.read.isFinite()&&it.shot>0&&it.read>0&&
++            b.all{p->abs(ln(p.variance/predict(it,p.signal)))<=.30}}
++    }
++}
+diff --git a/app/version.properties b/app/version.properties
+index 5a00efc65d3cfa8a54ca33bb416b462254bb9ea7..d1c67422b69e6be5b6206ce56bb1b1a1372f8a51 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727024
+-VERSION_BUILD=27024
++VERSION_NAME=0.9727025
++VERSION_BUILD=27025
