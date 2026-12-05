@@ -11,6 +11,7 @@ e=read('Iris26975CPinnedDonorProEngine.kt');r=read('RawDemosaicProcessor.kt');d=
 assert 'sharpenSupport27027 = merged.sharpenSupport27027.takeIf { photo1291 }' in e and 'sdrPgtmGuard27028 = photo1291 && preparation.hdrRatio != null' in e
 assert 'metadata = sdrMetadata27028' in r and 'metadata = actualMetadata' in r and 'profile_rgb_before_pgtm_' in r and 'pgtm_adobe_fused_' in r
 assert 'preserveSubjectExposure(' in read('DngPhotonProfileGainTableAlgorithm.kt') and 'adaptiveFusion27027 != null' in read('RawSceneExposureEstimator.kt')
+assert d.count('DngCaptureDiagnostics.makerNote(extraFacts = emptyMap())')==1 and 'DngCaptureDiagnostics.makerNote()' not in d, '27028 V1 missing extraFacts regression'
 assert 'private const val MAX_BYTES=4L*1024*1024*1024' in d and 'Executors.newSingleThreadExecutor()' in d and 'waitIdle()' in d and 'application/zstd' in d
 assert e.index('exact_pre_jpeg_sdr')<e.index('Jpeg444ExportEncoder.write(')<e.index('Iris26975CDonorMediaStorePublisher.publish(')<e.index('dump.finish()')
 assert 'archive_write_' in read('dngCreator.cpp') and 'write_add_filter_zstd' in read('dngCreator.cpp')

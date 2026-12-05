@@ -99,7 +99,7 @@ internal class Iris27024StageDump private constructor(
     fun finish(){
         if(handedOff)return
         try{
-            buffer("capture_log",ByteBuffer.wrap(DngCaptureDiagnostics.makerNote()),"Photon capture log")
+            buffer("capture_log",ByteBuffer.wrap(DngCaptureDiagnostics.makerNote(extraFacts = emptyMap())),"Photon capture log")
             File(dir,"manifest.txt").writeText("schema=27028-v1\nentries: filename,bytes,layout\n"+manifest.joinToString("\n"))
             worker.execute{compress()};handedOff=true
         }catch(e:Exception){PLog.w("Iris27028Dump","Queue failed: ${e.message}")}
