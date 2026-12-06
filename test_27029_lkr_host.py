@@ -1,0 +1,90 @@
+from pathlib import Path
+import re, subprocess, itertools
+import tempfile
+R=Path(__file__).resolve().parent
+p=R/'app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp'
+tmp=tempfile.TemporaryDirectory();a=Path(tmp.name)
+s=(p/'lkrl_solver.cpp').read_text(); f=s[s.index('static bool MeasureDctNoiseSpectrum'):s.index('bool LiteSolver::denoiseDct(')]
+struct=s[s.index('struct DctPush {'):s.index('// float -> IEEE half')]
+ph=(p/'lkrl_phase.cpp').read_text(); ph=ph[ph.index('static float PhaseGuideCost'):ph.index('void PhaseSearch::rank(')]
+hdr=(p/'lkrl_phase.h').read_text(); print(re.findall(r'kSide\s*=\s*[^;]+',hdr))
+source='''#include <vector>
+#include <array>
+#include <algorithm>
+#include <cmath>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <random>
+#include <cstddef>
+class PhaseSearch {public: static constexpr int kSide=128,kPixels=kSide*kSide; static float cost_at(const float*,uint32_t,float,float);};
+'''+struct+f+ph+'''
+int main(){
+ const int H=128,W=128,N=H*W; float wb[3]={1,1,1}, shape[64];
+ std::vector<float> im(3*N,.3f),ns(N,1.f);
+ assert(MeasureDctNoiseSpectrum(im,H,W,wb,&ns,0,1,.0001f,shape));
+ assert(shape[0]==0); for(float a:shape) assert(a>=0 && a<.00001f);
+ puts("PASS constant / DC preservation");
+ for(int c=0;c<3;++c)for(int y=0;y<H;++y)for(int x=0;x<W;++x)im[c*N+y*W+x]=.3f+.01f*std::cos(3.141592653589793*(2*(x%8)+1)*6/16);
+ assert(MeasureDctNoiseSpectrum(im,H,W,wb,&ns,0,1,.0001f,shape));
+ assert(shape[6]>25.f && shape[6]<35.f); for(int i=1;i<64;++i)if(i!=6)assert(shape[i]<1e-5f);
+ puts("PASS isolated horizontal frequency / coefficient indexing");
+ for(int c=0;c<3;++c)for(int y=0;y<H;++y)for(int x=0;x<W;++x)im[c*N+y*W+x]=.3f+.02f*std::cos(3.141592653589793*(2*(y%8)+1)*5/16);
+ assert(MeasureDctNoiseSpectrum(im,H,W,wb,&ns,0,1,.0001f,shape)); assert(shape[40]>120 && shape[40]<135);
+ puts("PASS vertical frequency / amplitude scaling");
+ std::fill(ns.begin(),ns.end(),2.f);assert(!MeasureDctNoiseSpectrum(im,H,W,wb,&ns,0,1,.0001f,shape));for(float a:shape)assert(a==0);
+ puts("PASS reject entirely lost-frame support");
+ std::fill(ns.begin(),ns.end(),1.f);assert(!MeasureDctNoiseSpectrum(im,H,W,wb,&ns,0,1,0,shape));
+ std::fill(im.begin(),im.end(),std::numeric_limits<float>::quiet_NaN());assert(!MeasureDctNoiseSpectrum(im,H,W,wb,&ns,0,1,.0001f,shape));
+ puts("PASS zero noise model and nonfinite samples");
+ std::vector<float> g(2*128*128);auto field=[](int x,int y){return float(.4*sin(.113*x+.17*y)+.3*cos(.21*x-.07*y)+.2*sin(.19*x+.37*y));};
+ for(int y=0;y<128;++y)for(int x=0;x<128;++x){g[y*128+x]=field(x,y);g[128*128+y*128+x]=field(x-6,y+3)+.12f;}
+ assert(PhaseSearch::cost_at(g.data(),1,6,-3)<1e-6f);assert(PhaseSearch::cost_at(g.data(),1,0,0)>.01f);
+ assert(std::isinf(PhaseSearch::cost_at(g.data(),1,20,0)));assert(std::isinf(PhaseSearch::cost_at(g.data(),0,0,0)));
+ puts("PASS phase displacement / exposure offset / range guards");
+ for(float x:{-19.f,19.f})for(float y:{-19.f,19.f})assert(std::isfinite(PhaseSearch::cost_at(g.data(),1,x,y)));
+ puts("PASS phase cost edge bounds");
+ printf("PASS DctPush %zu-byte actual layout\\n",sizeof(DctPush));
+}
+'''
+(a/'test_actual_new.cpp').write_text(source)
+subprocess.run(['g++','-std=c++17','-O2','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(a/'test_actual_new.cpp'),'-o',str(a/'test_actual_new')],check=True)
+subprocess.run([str(a/'test_actual_new')],check=True)
+shader=(p/'shaders/rescue_apply.comp').read_text(); med=shader[shader.index('float median9'):shader.index('void main')]; pairs=[tuple(map(int,x)) for x in re.findall(r'S2\((\d+),\s*(\d+)\)',med)]; assert len(pairs)==19
+for bits in itertools.product((0,1),repeat=9):
+ v=list(bits)
+ for i,j in pairs:v[i],v[j]=min(v[i],v[j]),max(v[i],v[j])
+ assert v[4]==sorted(bits)[4]
+print('PASS exact shader median network: all 512 binary inputs (zero-one principle)')
+
+# Actual adaptive Photo helpers: same existing host test slot.
+host27028='package com.hinnka.mycamera.processor.experimentc.original129.raw\nimport com.hinnka.mycamera.processor.experimentc.original129.processor.Iris27027SharpenSupport\nimport kotlin.math.abs\nfun main() {\n    val m=Iris27027AdaptiveMetering\n    val empty=Iris27027AdaptiveMetering.Target(4000,3000,emptyList())\n    fun rgb(centre:Float,edge:Float)=FloatArray(64*64*3){ i -> val x=i/3%64; val y=i/3/64; if(x in 20..43 && y in 20..43) centre else edge }\n    fun plan(rgb:FloatArray,t:Iris27027AdaptiveMetering.Target=empty,ev:Float=0f,short:Float=1f,long:Float=2f)=m.plan(rgb,64,64,t,1f,short,long,2f,.1f,4f,8f,ev)\n    check(plan(rgb(.3f,.3f))==null)\n    check(plan(rgb(.01f,.01f))==null)\n    check(plan(rgb(.15f,.65f),ev=.5f)==null)\n    val face=Iris27027AdaptiveMetering.Target(4000,3000,listOf(Iris27027AdaptiveMetering.Region(.32f,.32f,.68f,.68f,1f,Iris27027AdaptiveMetering.Kind.FACE)))\n    val f=checkNotNull(plan(rgb(.15f,.65f),face));check(f.longTet>2f && f.longTet<=2.298f && f.shortTet<=1f)\n    val spot=Iris27027AdaptiveMetering.Target(4000,3000,listOf(Iris27027AdaptiveMetering.Region(.32f,.32f,.68f,.68f,1f,Iris27027AdaptiveMetering.Kind.SPOT)))\n    val s=checkNotNull(plan(rgb(.8f,.3f),spot));check(s.longTet<2f && s.longTet>=1.74f)\n    val h=checkNotNull(plan(rgb(.3f,1f)));check(h.shortTet in .87f.. .9f && h.longTet/h.shortTet<=8f)\n    check(m.plan(FloatArray(12),2,2,empty,1f,1f,2f,2f,.1f,4f,8f,0f)==null)\n    val r=FloatArray(16){if(it%4==3) .2f else .01f};val sh=FloatArray(16){if(it%4==3) 4f else .01f};sh[3]=1f;r[5]=.09f\n    val map=checkNotNull(Iris27027SharpenSupport.fromMeasured(2,2,4000,3000,r,sh,.01f,.01f));val a=map.values()\n    check(abs(a[0]-.25f)<1e-6 && a[1]<a[2] && a[2]==1f && a[3]==1f)\n    a[2]=0f;check(map.values()[2]==1f)\n    check(Iris27027SharpenSupport.fromMeasured(2,2,4000,3000,FloatArray(16){Float.NaN},sh,.01f,.01f)==null)\n    val dark=checkNotNull(plan(rgb(.075f,.65f),face));check(dark.subjectRecoveryEv27028 in .01f.. .45f)\n    check(Iris27028SdrPolicy.preserveSubjectExposure(-.6f,.45f) in -.151f.. -.149f)\n    check(Iris27028SdrPolicy.preserveSubjectExposure(-.1f,.45f)==0f)\n    check(Iris27028SdrPolicy.preserveSubjectExposure(.2f,.45f)==.2f)\n    val safe=floatArrayOf(1f,1f,1f,1f);check(Iris27028SdrPolicy.monotonicGainRows(safe,4)==null)\n    val input=floatArrayOf(2f,2f,.4f,.1f,1f,1f,1f,1f);val saved=input.copyOf()\n    val fixed=checkNotNull(Iris27028SdrPolicy.monotonicGainRows(input,4));check(input.contentEquals(saved));check(fixed[0]==input[0] && fixed[1]==input[1]);check(fixed.copyOfRange(4,8).contentEquals(saved.copyOfRange(4,8)))\n    for(i in 2..3)check(fixed[i].toDouble()+i.toDouble()*(fixed[i]-fixed[i-1])>=0.0)\n    check(Iris27028SdrPolicy.monotonicGainRows(floatArrayOf(Float.NaN,1f,1f,1f),4)==null)\n    println("PASS adaptive metering/support, bounded face recovery and monotonic PGTM helper cases")\n}\n'
+(a/'host27028.kt').write_text(host27028)
+k=R/'app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129'
+subprocess.run(['kotlinc',str(k/'processor/Iris27027SharpenSupport.kt'),str(k/'raw/Iris27027AdaptiveMetering.kt'),str(k/'raw/Iris27028SdrPolicy.kt'),str(a/'host27028.kt'),'-include-runtime','-d',str(a/'host27028.jar')],check=True)
+subprocess.run(['java','-jar',str(a/'host27028.jar')],check=True)
+
+# 27029 changed highlight path: conservative shader equation regression, no new harness.
+def highlight27029():
+    import math
+    def ramp(a,b,x):
+        t=max(0,min(1,(x-a)/(b-a)));return t*t*(3-2*t)
+    def erode(q):
+        return [min(q[max(0,min(len(q)-1,i+d))] for d in (-1,0,1)) for i in range(len(q))]
+    def linear(q,x):
+        p=x/4-.5;i=math.floor(p);t=p-i
+        return (1-t)*q[max(0,min(len(q)-1,i))]+t*q[max(0,min(len(q)-1,i+1))]
+    def feather(q):
+        return [min([v]+[min(q[max(0,i-d)],q[min(len(q)-1,i+d)])*(1-ramp(4,12,d))+ramp(4,12,d) for d in range(1,12)]) for i,v in enumerate(q)]
+    for q in ([0]*64,[1]*64,[.5]*64,[0,1]*32,[0]*16+[1]*32+[0]*16,[1]*31+[0]+[1]*32):
+        raw=[q[i//4] for i in range(256)];clean=erode(q);soft=[linear(clean,i+.5) for i in range(256)];out=feather(soft)
+        assert all(0<=a<=b+1e-12 for a,b in zip(out,soft));assert all(a==0 for a,b in zip(out,raw) if b==0)
+        if len(set(q))==1:assert all(abs(v-q[0])<1e-12 for v in out)
+        if q==[0]*16+[1]*32+[0]*16:
+            jump=max(abs(b-a) for a,b in zip(out,out[1:]));assert jump<.25
+            print('PASS conservative SHORT feather: maximum unit-step change',jump)
+    assert ramp(.90,.98,.90)==0 and ramp(.90,.98,.98)==1
+    assert 0<ramp(.90,.98,.94)*.5*ramp(.00001,.025,.02)<.5
+    print('PASS zero/full/partial SHORT confidence, rejected cells never admitted; equation-level only')
+highlight27029()
