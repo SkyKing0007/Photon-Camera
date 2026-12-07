@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+import sys,xml.etree.ElementTree as ET
+import build_27037_incremental as b
+R=b.R;assert sys.argv[1:] in [['--payload'],['--live']];live=sys.argv[1]=='--live';root=R if live else R/'handoff_payload_27037'
+changed,base,expected=b.scope();assert all(b.sha(root/p)==expected[p] for p in changed)
+for name in ('Iris26998GlesMgcSabreResolveShaders.kt','Iris27024NoiseSupport.kt','Iris26985CLkrNative.java','CaptureController.java','Iris27027SharpenSupport.kt','GlesMgcSharpenShaders.kt','Jpeg444ExportEncoder.kt','DngPhotonProfileGainTableAlgorithm.kt','DngProfileGainTableMap.kt','RawSrgbPass.kt','RawSceneExposureEstimator.kt','RawSceneExposureMatcher.kt','preferences.xml','dngCreator.cpp','Iris27020CAuxiliaryRawSpool.kt','Iris27020CAuxiliaryPolicy.java','CameraActivity.java','AndroidManifest.xml'):
+ paths=[p for p in base if p.endswith('/'+name)];assert paths,name;assert all(base[p]==expected[p] for p in paths),name
+assert all(base[p]==expected[p] for p in base if ('/cpp/' in p or '/jniLibs/' in p or '/assets/' in p) and p not in changed)
+def read(name):return (root/next(p for p in base if p.endswith('/'+name))).read_text()
+if live:
+ k=read('Iris26998GlesMgcRawSpatialStacker.kt');s=read('Iris27020SabreAuxiliaryShaders.kt');d=read('Iris27024StageDump.kt');svc=read('Iris27030DiagnosticArchiveService.kt')
+ if live:
+  c=(R/next(p for p in base if p.endswith('/Iris27023RawCalibration.kt'))).read_text()
+  assert 'val old=qualifyMetadata(' in c and 'phase_response_disagreement' in c and 'scales[c]=(1-offset)/(1+fit.slope)' in c and 'ratio*common>=1.0' in c and 'gridWidth27031' in c and 'blockResiduals' in c
+ assert 'ratio*=fit.exposureCorrection27030' in k and k.index('ratio*=fit.exposureCorrection27030')<k.index('uniform1f(activeAlignment27023,"uExposureScale",ratio)') and 'noiseFrame27024(calibration,null,ratio)' in k
+ assert 'frameWeight=min(frameWeight,texelFetch(uRejection,center,0).r);' in s and 'oWeight=vec2(min(center,sum/weights),texelFetch(uMask,p,0).g);' in s and s.count('smoothstep(0.0,4.0,float(d))')==2
+ assert all(x in s for x in ('uShortCandidate0','uShortCandidate1','uShortNoiseShot0','uShortNoiseRead0','rawSupport','uReverseFlow'))
+ assert 'if(gainCount27020==0)scene27020=accumulatedColor' in k and 'counts[2]==0L' in k and 'rangeScale27020=1f' in k
+ assert 'mergeWeight27029,calibration,group[0],group[1]' in k and 'short_resolved_feathered_rgba' in k and 'shortCandidate27031' in k
+ assert d.count('DngCaptureDiagnostics.makerNote(extraFacts = emptyMap())')==1 and 'DngCaptureDiagnostics.makerNote()' not in d, '27028 V1 missing extraFacts regression'
+ assert 'private const val MAX_BYTES=44L*1024*1024' in d and 'noBackupFilesDir' in d and 'marker.renameTo(File(dir,".ready"))' in d and 'Queued after JPEG publication' in d
+ assert svc.index('while(!ready.isFile)')<svc.index('ZipOutputStream(DigestOutputStream') and 'START_REDELIVER_INTENT' in svc and 'Executors.newSingleThreadExecutor()' in svc and 'application/zip' in svc and 'zip.setLevel(1)' in svc and 'BUSY_TIMEOUT_MS=120_000L' in svc and 'ARCHIVE_TIMEOUT_MS=600_000L' in svc and 'actual.digest().contentEquals(expected)' in svc and 'if(committed||(!ready.isFile&&Iris27024StageDump.activeCaptures()==0))dir.deleteRecursively()' in svc
+ assert 'connectedShort27032' in s and 'connectedShortGpu27037' in s and 'connectedShortGpu27037' in k and 'GL_RG8' in k
+ assert 'rawRegions(' in d and 'gainTableWitnesses' in d and 'schema=27037-wip-v1' in d
+ assert '2703[01234567]' in svc
+ if live:
+  e=read('Iris26975CPinnedDonorProEngine.kt')
+  assert 'preparation.finalShortGain?.let { it * profileScale27023 }' in e and 'adaptiveHighlight27032' in e
+ if live:
+  e=read('Iris26975CPinnedDonorProEngine.kt')
+  assert 'planCaptureHighlight27032' in read('Iris27028SdrPolicy.kt') and 'captureScene27032' in read('RawDemosaicProcessor.kt')
+ assert 'clipFallbackFeatherHorizontal27032' in s and 'rawClipFallback27032' in k and 'clipFallback27032=horizontal27029' in k
+ assert 'uReferenceEvidence27032' in s and 'oClipFallback27032=clip*(1.0-smoothstep(0.001,0.5,a))' in s
+ if live:
+  e=read('Iris26975CPinnedDonorProEngine.kt')
+  assert 'auxiliaryClipFallback27032' in read('MultiFrameStacker.kt') and 'auxiliaryClipFallback27032' in read('RawDemosaicProcessor.kt')
+ if live:
+  e=read('Iris26975CPinnedDonorProEngine.kt')
+  assert 'float residual=max(fallbackPair.g,fallback*(1.-accepted));' in read('Iris27023AuxiliaryLateResolve.kt') and 'for(int d=1;d<=6 && fallback<1.;d++)' in read('Iris27023AuxiliaryLateResolve.kt')
+ if live:
+  e=read('Iris26975CPinnedDonorProEngine.kt')
+  assert 'captureRawRgbAt27032' in read('RawOutputPass.kt') and 'uCaptureScene27032!=0' in read('RawOutputPass.kt') and 'captureClipSource27032 = borrowedGpuSource.textureId' in read('RawDemosaicProcessor.kt')
+ assert 'bool observed27036=' in read('GpuReferenceGainmapProducer.kt') and 'mix(rendered27036,conservative27036,fallback)' in read('GpuReferenceGainmapProducer.kt') and 'mix(captureFinish27032(rgb,scene),rgb,fallback)' not in read('GpuReferenceGainmapProducer.kt')
+ if live:
+  e=read('Iris26975CPinnedDonorProEngine.kt')
+  assert 'captureScene27034 = captureScene27032.takeIf { photo1291 }' in e and 'captureScene27032?.recycle()' in e
+ if live:
+  e=read('Iris26975CPinnedDonorProEngine.kt')
+  assert 'selectedRaw27036(referenceFirstFrames, sourceBounds, whiteLevel)' in read('experimentc/original129/processor/GlesMgcRawFusion.kt') and 'referenceRegions(b,w,h,white,bounds.left,bounds.top,bounds.width(),bounds.height())' in d and 'MAX_REPLAY_RAW_BYTES27036=768L*1024*1024' in d
+ if live:
+  e=read('Iris26975CPinnedDonorProEngine.kt')
+  assert e.index('exact_pre_jpeg_sdr')<e.index('Jpeg444ExportEncoder.write(')<e.index('Iris26975CDonorMediaStorePublisher.publish(')<e.index('dump.finish()')
+ if live:
+  e=read('Iris26975CPinnedDonorProEngine.kt')
+  assert 'finally { Iris27024StageDump.captureEnded() }' in e
+ if live:
+  b.exact(R,'27037_EXPECTED_FULL_APP.sha256','live source scope')
+  p=(R/next(p for p in base if p.endswith('/Iris27020CAuxiliaryPolicy.java'))).read_text();ui=(R/next(p for p in base if p.endswith('/CameraActivity.java'))).read_text()
+  assert 'hasCoherentHighlight' in p and 'return actualSs==p.normalShutterNs && actualIso==r.iso' in p and 'new Request(Role.SHADOW_GAIN,normalSs,probe)' in p and 'resumePending(this)' in ui
+  xml=ET.parse(R/'app/src/main/AndroidManifest.xml').getroot();a='{http://schemas.android.com/apk/res/android}'
+  assert {'android.permission.FOREGROUND_SERVICE','android.permission.FOREGROUND_SERVICE_DATA_SYNC'}<={x.attrib[a+'name'] for x in xml.findall('uses-permission')}
+  service=next(x for x in xml.findall('application/service') if x.attrib[a+'name'].endswith('.Iris27030DiagnosticArchiveService'))
+  assert service.attrib[a+'exported']=='false' and service.attrib[a+'foregroundServiceType']=='dataSync' and service.attrib[a+'stopWithTask']=='false'
+ print('PASS C OFF connected SHORT, physical range, adaptive SDR plan, compact diagnostic ZIP and protected capture/native ownership')
+ assert 'uConnectedState27033' in s and 'computeState27033' in s and 'uConnectedState27033' in k
+ assert 'MAX_ARCHIVE_ATTEMPTS=2' in d and 'claimArchive' in d and 'archiveOwner' in d and 'noteArchiveFailure' in svc and 'releaseArchive' in svc
+ assert 'yellowCandidate27033' in read('GpuReferenceGainmapProducer.kt')
+ print('PASS 27033 narrow yellow correction, direct SHORT provenance and bounded diagnostic archive scope')
+if live:
+ cal=read('Iris27023RawCalibration.kt');stack=read('Iris26998GlesMgcRawSpatialStacker.kt');tone=read('GpuReferenceGainmapProducer.kt');scene=read('RawOutputPass.kt');late=read('Iris27023AuxiliaryLateResolve.kt');eng=read('Iris26975CPinnedDonorProEngine.kt');gain=read('GainmapSource.kt');dump=read('Iris27024StageDump.kt');service=read('Iris27030DiagnosticArchiveService.kt')
+ assert 'shortExposureCorrection27034' in cal and 'supported.size<8' in cal and 'phase.any' in cal and 'actual !in 2.0..8.5' in cal
+ assert 'shortExposureCorrection27034(calibrationMoments27030' in stack and 'ratio*=correction27034' in stack and 'releaseTexturesFrom(transient)' in stack and 'ratio*=fit.exposureCorrection27030' in stack
+ assert 'preserveWarm27034(rgb,encoded)' in tone and 'uCaptureProbe27032' in tone and 'protectCapture27033' in tone
+ assert 'float residual=max(fallbackPair.g,fallback*(1.-accepted));' in late and 'acceptedFootprint27034' in scene and 'uint word27036=(valid27036?8192u:4096u)|(acceptedCode27036<<6)|residualCode27036;' in scene and tone.count('(evidence27036&61440u)==8192u')==2
+ assert 'measureGainCapacity27034' in tone and 'reduceGainCapacity27036' in tone and 'renderRatioGrid27036' in tone and 'setRatioMax(fullHdrRatio' in tone and 'setDisplayRatioForFullHdr(fullHdrRatio)' in tone and 'uSceneExposure27035' in tone and 'sumEv+=log2(clamp(ratio,1.0,128.0))' in tone
+ assert 'captureScene27034 = captureScene27032.takeIf { photo1291 }' in eng and 'captureScene27032?.recycle()' in eng and 'captureScene27034: Bitmap?' in gain
+ assert 'val id="27037-' in dump and '2703[01234567]' in service
+ print('PASS 27034 exact color/SHORT/adaptive gainmap and diagnostics identity scope')
+
+if live:
+ assert 'adaptiveHighlight27032 = photo1291 && preparation.hdrRatio != null' in eng and 'normalClip27035' in stack and 'normalClip27035' in read('MultiFrameStacker.kt') and 'captureSceneExposureGain27035' in eng and 'captureSceneExposureGain27035' in gain
+ assert 'uSceneExposure27035' in tone and 'float physical=clamp((sceneY+uOffset)/(y+uOffset),1.0,128.0)' in tone
+ assert 'float toe=smoothstep(0.008,0.04,y)' in tone
+ native=R/'app/src/main/cpp/iris26985c_lkr2420/tools/lkr-lite/src/main/cpp'
+ assert 'IRIS27035C_LKRL_DERING' in (native/'lkrl_adapter.cpp').read_text()
+ assert 'wnet_feat' in (native/'CMakeLists.txt').read_text() and (native/'iris27035_wnet.h').is_file()
+ print('PASS 27035 independent NORMAL/SHORT HDR ownership and existing prior source contracts')
