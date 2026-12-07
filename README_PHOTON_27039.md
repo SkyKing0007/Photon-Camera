@@ -1,0 +1,2 @@
+# Photon 27039 — runtime texture accounting and failed-capture diagnostics
+Controlled device trial. Same three-stage upload to experimental-clean-photon-rebuild. Processing Dumps defaults OFF. When enabled, use compact mode unless explicitly requesting full replay. Terminal failure archives contain the actual available stage data, failure reason and capture log, not a fabricated final JPEG. 27038 capture failed during texture accounting, before publication; 27039 does not change fusion or rendering mathematics. Actual Android capture and archive publication must be tested.
