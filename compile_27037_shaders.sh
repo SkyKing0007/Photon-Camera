@@ -10,7 +10,7 @@ python3 -S verify_27037_v6_current_glsl.py --selftest
 python3 -S verify_27037_v6_current_glsl.py --audit
 ORIGINAL=compile_26974_shaders.sh
 [ -f "$ORIGINAL" ] || { echo '26989 BLOCKED: original 26974 shader compiler missing' >&2; exit 7; }
-EXPECTED_GIT_BLOB=7f31528bc83ba4867476e365c68aee8558201478
+EXPECTED_GIT_BLOB=7f31528bc83ba4867476e358c68aee8558201478
 [ "$(git hash-object "$ORIGINAL")" = "$EXPECTED_GIT_BLOB" ] || { echo '26989 BLOCKED: actual successful 26974 shader compiler changed' >&2; exit 7; }
 TMP=$(mktemp "$PWD/.photon_26989_compile_24.XXXXXXXX.sh")
 trap 'rm -f -- "$TMP"' EXIT

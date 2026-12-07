@@ -1,2 +1,4 @@
 # Photon 27037 — GPU exposure fusion and replay
 Controlled device trial only. Upload contents of STAGE_1_UPLOAD_FIRST, STAGE_2_UPLOAD_SECOND and STAGE_3_UPLOAD_LAST in that order to experimental-clean-photon-rebuild. Never upload ZIP/APK to source or dev. Do not upload OFFLINE_REPLAY_NOT_FOR_UPLOAD. Exact prior successful build procedure retained. Real compiler and assemble gates remain mandatory. Enable the existing intermediate dump option for one controlled reference capture. Three original frames are witnesses, not a full temporal burst. White-block root cause and full physical camera-to-JPEG/R parity are not established. See local verification and offline replay notes.
+
+V2: same build and APK version 27037, compiler pin correction only. Replace the existing stage files in the same order, with the changed trigger last. Workflow bytes are unchanged; do not manually rerun the failed V1 commit. No new image processing changes. The previous APK was never assembled.
