@@ -1,0 +1,932 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+index 68f585440f1bc6f618e900dcfef99b26f18f3d86..eeb3bd5292c16b441872bd89ba3865c713ec956d 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+@@ -80,11 +80,9 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+         val reference = burst.reference
+         val rawFrame = reference.metadata
+         if(dump!=null) {
+-            dump.text("capture_identity","lens=${burst.physicalCameraId} reference=${burst.referenceTimestampNs} aux=${burst.auxiliaryAudit27021}")
+-            dump.referenceRegions(reference.raw16(),reference.rawWidth,reference.rawHeight,reference.metadata.sensorWhiteLevel)
++            dump.text("capture_identity","lens=${burst.physicalCameraId} captureReference=${burst.referenceTimestampNs} aux=${burst.auxiliaryAudit27021}")
+             for((i,f) in (burst.frames+burst.auxiliaryFrames27020).withIndex()) {
+                 val m=f.metadata;val n=m.copyCanonicalNoiseForAudit()
+-                if(f===reference || f.auxiliaryRole27020!=null)dump.rawRegions("raw_${i}_${m.frameNumber}",f.raw16(),f.rawWidth,f.rawHeight,"sensor=${f.sensorWidth}x${f.sensorHeight} crop=${f.cropLeft},${f.cropTop}")
+                 dump.text("raw_${i}_metadata","timestamp=${m.sensorTimestampNs} frame=${m.frameNumber} role=${f.auxiliaryRole27020 ?: "NORMAL"} exposureNs=${m.exposureTimeNs} iso=${m.sensitivityIso} cfa=${m.cfaPattern} white=${m.sensorWhiteLevel} black=${m.copyCanonicalBlackForAudit().contentToString()} wb=${m.copyCanonicalWbForAudit().contentToString()} shot=${n.first.contentToString()} read=${n.second.contentToString()} focus=${m.focusDistanceDiopters} lensState=${m.lensState} rollingShutterNs=${m.rollingShutterSkewNs} minIso=${m.minimumSensitivityIso} maxAnalogIso=${m.maximumAnalogSensitivityIso}")
+             }
+         }
+@@ -486,7 +484,7 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+                     tuningSnr.denoise, preparation.finalShortGain?.let { it * profileScale27023 })
+                 val balanced27016 = rawGpuGainmapProducer.recalibratePhoto27003(originalSdr,
+                     Iris26978CFinalOutput.photoToneCurve27011(transaction.shadows27001),
+-                    transaction.saturation27005, naturalStrength27012, captureScene27032.takeIf { shortApplied27023 })
++                    transaction.saturation27005, naturalStrength27012, captureScene27032)
+                 // Keep the capture scene alive for the independent adaptive gainmap pass.
+                 sdr = balanced27016.bitmap
+                 hdrBalance27016 = balanced27016.hdrBalance
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+index 7be496ad1c0451ea5aeb02dcb13ea62eda6abe98..38d2ba89bcacb4be17617817edc4705805f40e37 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+@@ -288,6 +288,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         val hdrTexture = uploadBitmapTexture(hdrUpload.bitmap)
+         val target = createRenderTarget(width, height)
+         var sceneTexture27034=0
++        var ratioGrid27036: RenderTarget? = null
+         try {
+             val sceneExposure27035=source.captureSceneExposureGain27035?.takeIf { it.isFinite() && it>0f }
+             val scene27034=source.captureScene27034?.takeIf { preTone!=null && sceneExposure27035!=null && !it.isRecycled &&
+@@ -297,11 +298,17 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 try {
+                     sceneTexture27034=uploadBitmapTexture(scene27034)
+                     val probe=createRenderTarget(width,height,float27032=true)
+-                    try {
+-                        renderRawLumaResidualPass(probe,lutLuminanceGainTexture,sdrTexture,hdrTexture,true,
+-                            config.minGainRatio,config.maxGainRatio,strength,sceneTexture27034,true,checkNotNull(sceneExposure27035))
+-                        fullHdrRatio=measureGainCapacity27034(width,height,config.maxGainRatio)
+-                    } finally { probe.release() }
++                    ratioGrid27036=probe
++                    renderRawLumaResidualPass(probe,lutLuminanceGainTexture,sdrTexture,hdrTexture,true,
++                        config.minGainRatio,config.maxGainRatio,strength,sceneTexture27034,true,checkNotNull(sceneExposure27035))
++                    // Reuse the exact measured ratio grid. A GPU maximum reduction reads
++                    // one float texel, rather than downloading the entire RGBA32F grid.
++                    fullHdrRatio=try { reduceGainCapacity27036(probe,config.maxGainRatio) }
++                    catch(failure:Exception) {
++                        PLog.w(TAG,"27036 GPU gain reduction unavailable: ${failure.message}")
++                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER,probe.framebufferId)
++                        measureGainCapacity27034(width,height,config.maxGainRatio)
++                    }
+                 } catch(failure:Exception){
+                     PLog.w(TAG,"27034 adaptive HDR unavailable: ${failure.message}")
+                     if(sceneTexture27034!=0)GLES30.glDeleteTextures(1,intArrayOf(sceneTexture27034),0)
+@@ -313,7 +320,17 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 }
+             }
+             PLog.i(TAG,"27034 adaptive HDR active=${sceneTexture27034!=0} fullRatio=$fullHdrRatio")
+-            renderRawLumaResidualPass(
++            val cachedRatio27036=ratioGrid27036?.takeIf { sceneTexture27034!=0 }
++            val encodedCached27036=if(cachedRatio27036!=null) {
++                try {
++                    renderRatioGrid27036(target,cachedRatio27036,3,config.minGainRatio,fullHdrRatio)
++                    true
++                } catch(failure:Exception) {
++                    PLog.w(TAG,"27036 cached gain encoding unavailable: ${failure.message}")
++                    false
++                }
++            } else false
++            if(!encodedCached27036) renderRawLumaResidualPass(
+                 target = target,
+                 lutLuminanceGainTexture = lutLuminanceGainTexture,
+                 sdrTexture = sdrTexture,
+@@ -341,6 +358,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+             GLES30.glDeleteTextures(1, intArrayOf(sdrTexture), 0)
+             GLES30.glDeleteTextures(1, intArrayOf(hdrTexture), 0)
+             target.release()
++            ratioGrid27036?.release()
+             if(sceneTexture27034!=0)GLES30.glDeleteTextures(1,intArrayOf(sceneTexture27034),0)
+             lutLuminanceGainUpload.recycleIfTemporary()
+             sdrUpload.recycleIfTemporary()
+@@ -348,6 +366,44 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         }
+     }
+ 
++    // Same full-grid maximum as the inherited CPU scan, without a sparse estimate.
++    // Render and read in framebuffer coordinates so orientation is unchanged.
++    private fun reduceGainCapacity27036(grid:RenderTarget,floor:Float):Float {
++        var current=grid
++        try {
++            while(current.width>1 || current.height>1) {
++                GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
++                val next=createRenderTarget(downsampleDimension(current.width,4),downsampleDimension(current.height,4),float27032=true)
++                try { renderRatioGrid27036(next,current,2,1f,128f) }
++                catch(failure:Throwable) { next.release();throw failure }
++                if(current!==grid)current.release()
++                current=next
++            }
++            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER,current.framebufferId)
++            val pixel=ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder())
++            GLES30.glReadPixels(0,0,1,1,GLES30.GL_RGBA,GLES30.GL_FLOAT,pixel)
++            checkGlError("27036 reduced gain maximum")
++            val peak=pixel.getFloat(0)
++            check(peak.isFinite() && peak in 1f..128f)
++            return maxOf(floor,peak)
++        } finally { if(current!==grid)current.release() }
++    }
++
++    private fun renderRatioGrid27036(target:RenderTarget,source:RenderTarget,mode:Int,minRatio:Float,maxRatio:Float) {
++        GLES30.glUseProgram(rawLumaResidualProgram)
++        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER,target.framebufferId)
++        check(GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)==GLES30.GL_FRAMEBUFFER_COMPLETE)
++        GLES30.glViewport(0,0,target.width,target.height)
++        GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
++        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D,source.textureId)
++        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uRatioGrid27036"),4)
++        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMeasure27034"),mode)
++        GLES30.glUniform1f(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMinGainRatio"),minRatio)
++        GLES30.glUniform1f(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMaxGainRatio"),maxRatio)
++        try { drawQuad(rawLumaResidualProgram);checkGlError("27036 cached gain grid mode=$mode") }
++        finally { GLES30.glBindTexture(GLES30.GL_TEXTURE_2D,0) }
++    }
++
+     // Scan the actual encoded grid, not a sparse percentile or unrelated sensor maximum.
+     // Bound to 7 EV; the matching shader never emits higher values.
+     private fun measureGainCapacity27034(width:Int,height:Int,floor:Float):Float {
+@@ -400,6 +456,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uAdaptive27034"),if(sceneTexture27034!=0)1 else 0)
+         GLES30.glUniform2f(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMapSize27034"),target.width.toFloat(),target.height.toFloat())
+         GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMeasure27034"),if(measure27034)1 else 0)
++        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uRatioGrid27036"),2)
+         GLES30.glUniform1f(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uSceneExposure27035"),sceneExposure27035)
+         GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram, "uRetune27001"), if (correctedPhotoBase) 1 else 0)
+         GLES30.glUniform1f(
+@@ -1017,20 +1074,40 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 if(uMeasure27013==0 && (uCaptureProbe27032!=0 || uCaptureHighlight27032!=0)) {
+                     vec4 sceneData=texelFetch(uCaptureScene27032,p,0);
+                     vec3 scene=sceneData.rgb;
+-                    float fallback=clamp(sceneData.a,0.0,1.0);
++                    uint evidence27036=packHalf2x16(vec2(sceneData.a,0.0))&65535u;
++                    bool observed27036=(evidence27036&61440u)==8192u &&
++                        !any(isnan(sceneData))&&!any(isinf(sceneData));
++                    float fallback=float(evidence27036&63u)/63.0;
++                    // Keep the identical ordinary SDR finish as the baseline, including
++                    // the existing warm correction. A valid NORMAL scene can supply the
++                    // highlight curve without SHORT, but must never restyle midtones.
++                    vec3 legacy27036=preserveWarm27034(yellowCandidate27033,encoded);
++                    float code27036=encodeTone(dot(legacy27036,weights));
++                    float peak27036=encodeTone(max(legacy27036.r,max(legacy27036.g,legacy27036.b)));
+                     if(uCaptureProbe27032!=0) {
+                         float sceneY=dot(scene,weights);
+-                        fragColor=vec4(sceneY,encodeTone(dot(rgb,weights)),encodeTone(max(rgb.r,max(rgb.g,rgb.b))),fallback);
++                        // The fitter uses valid observations only. Censored samples do
++                        // not establish the scene's highlight contrast or range.
++                        fragColor=vec4(observed27036?sceneY:-1.0,code27036,peak27036,fallback);
+                         return;
+                     }
+-                    // Blend back to the original white rendering where RAW had no observable
+-                    // headroom and the accepted SHORT contribution is absent/weak.
+-                    if (fallback < 1.0) {
+-                        vec3 beforeCapture27033=rgb;
+-                        rgb=mix(captureFinish27032(rgb,scene),rgb,fallback);
+-                        protectCapture27033=any(notEqual(rgb,beforeCapture27033));
++                    float highlight27036=max(smoothstep(.76,.90,code27036),
++                        smoothstep(.76,.82,code27036)*smoothstep(.95,.985,peak27036));
++                    rgb=legacy27036;
++                    if(observed27036 && highlight27036>0.0) {
++                        vec3 rendered27036=captureFinish27032(legacy27036,scene);
++                        // A single observed-scene luminance shoulder. Clipping risk
++                        // retains conservative chroma at the SAME rendered luminance;
++                        // it cannot blend the SDR brightness back toward legacy white.
++                        float oldY27036=dot(legacy27036,weights),newY27036=dot(rendered27036,weights);
++                        vec3 oldDelta27036=(legacy27036-vec3(oldY27036))*(newY27036/max(oldY27036,1e-9));
++                        // Approach neutral display white continuously; preserve the
++                        // established warm-color direction when the scene is censored.
++                        oldDelta27036*=1.0-smoothstep(.96,1.0,encodeTone(newY27036));
++                        vec3 conservative27036=softChroma27010(newY27036,oldDelta27036,.97);
++                        rgb=mix(legacy27036,mix(rendered27036,conservative27036,fallback),highlight27036);
+                     }
+-                    protectCapture27033=protectCapture27033||fallback>0.0;
++                    protectCapture27033=true;
+                 }
+                 if(uMeasure27013==0&&!protectCapture27033) {
+                     rgb=yellowCandidate27033;
+@@ -1050,6 +1127,8 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         private val RAW_LUMA_RESIDUAL_FRAGMENT_SHADER = """
+             #version 300 es
+             precision highp float;
++            precision highp int;
++            precision highp sampler2D;
+             in vec2 vTexCoord;
+             out vec4 fragColor;
+             uniform sampler2D uLutLuminanceGainTexture;
+@@ -1060,6 +1139,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+             uniform int uAdaptive27034;
+             uniform vec2 uMapSize27034;
+             uniform int uMeasure27034;
++            uniform highp sampler2D uRatioGrid27036;
+             uniform float uSceneExposure27035;
+             uniform float uMinGainRatio;
+             uniform float uMaxGainRatio;
+@@ -1082,6 +1162,24 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+             }
+ 
+             void main() {
++                if(uMeasure27034==2){
++                    ivec2 origin=ivec2(gl_FragCoord.xy)*4;
++                    ivec2 size=textureSize(uRatioGrid27036,0);
++                    float peak=1.0; bool invalid=false;
++                    for(int j=0;j<4;j++)for(int i=0;i<4;i++){
++                        ivec2 at=origin+ivec2(i,j);
++                        if(any(greaterThanEqual(at,size)))continue;
++                        float v=texelFetch(uRatioGrid27036,at,0).r;
++                        if(isnan(v)||isinf(v)||v<1.0||v>128.0)invalid=true;
++                        else peak=max(peak,v);
++                    }
++                    fragColor=vec4(vec3(invalid?0.0:peak),1.0);return;
++                }
++                if(uMeasure27034==3){
++                    float ratio=texelFetch(uRatioGrid27036,ivec2(gl_FragCoord.xy),0).r;
++                    float normalized=(log2(ratio)-log2(uMinGainRatio))/(log2(uMaxGainRatio)-log2(uMinGainRatio));
++                    fragColor=vec4(vec3(clamp(normalized,0.0,1.0)),1.0);return;
++                }
+                 vec3 sdrLinear = srgbToLinear(texture(uSdrTexture, vTexCoord).rgb);
+                 vec3 hdrLinear = max(texture(uHdrTexture, vTexCoord).rgb, vec3(0.0));
+                 const vec3 LINEAR_SRGB_LUMA = vec3(0.2126, 0.7152, 0.0722);
+@@ -1135,16 +1233,18 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                             vec3 base=srgbToLinear(texelFetch(uSdrTexture,at,0).rgb);
+                             float y=max(dot(base,LINEAR_SRGB_LUMA),0.0);
+                             float ratio=strengthRatio;
+-                            if(!any(isnan(scene))&&!any(isinf(scene))){
++                            uint evidence27036=packHalf2x16(vec2(scene.a,0.0))&65535u;
++                            bool observed27036=(evidence27036&61440u)==8192u &&
++                                !any(isnan(scene))&&!any(isinf(scene));
++                            if(observed27036){
++                                // Exactly the same observed scene as SDR, but an independent
++                                // HDR target from physical exposure. A censored observation
++                                // is not a recovered highlight. Never augment it with a second
++                                // competing legacy HDR target just because confidence changed.
+                                 float sceneY=max(dot(scene.rgb,LINEAR_SRGB_LUMA),0.0)*uSceneExposure27035;
+-                                // Positive alpha denotes unresolved sensor clipping. Use
+-                                // its measured lower-bound radiance or the legacy conservative
+-                                // fallback, not fabricated SHORT data. Negative alpha is
+-                                // independently accepted SHORT. Zero is valid NORMAL.
+                                 float physical=clamp((sceneY+uOffset)/(y+uOffset),1.0,128.0);
+                                 float toe=smoothstep(0.008,0.04,y);
+                                 ratio=exp2(log2(physical)*toe*min(normalizedStrength,1.0));
+-                                if(scene.a>0.0)ratio=mix(ratio,max(ratio,strengthRatio),clamp(scene.a,0.0,1.0));
+                             }
+                             sumEv+=log2(clamp(ratio,1.0,128.0));count+=1.0;
+                         }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawFusion.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawFusion.kt
+index cc73c061c74a9258b1a4ce6077fe5c2e8acb4252..306f19550965f3595d6a7543668561dcac297c16 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawFusion.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawFusion.kt
+@@ -1,6 +1,7 @@
+ package com.hinnka.mycamera.processor.experimentc.original129.processor
+ 
+ import android.graphics.Rect
++import com.hinnka.mycamera.processor.experimentc.original129.raw.Iris27024StageDump
+ import com.hinnka.mycamera.processor.experimentc.original129.utils.PLog
+ 
+ /**
+@@ -133,6 +134,7 @@ internal class GlesMgcRawFusion(
+         )
+         val fastMomentsRawStats = baseFrameSelection.fastMomentsRawStats
+         if (mergeMethod == MgcMergeMethod.SABRE) {
++            if (photo1291) Iris27024StageDump.current()?.selectedRaw27036(referenceFirstFrames, sourceBounds, whiteLevel)
+             return GlesMgcRawSabreProcessor(
+                 width = width,
+                 height = height,
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+index 7f566b6c103fb3b0631d34853d0ba9a7bd302042..951c16c092311696b42cd7d9e4d80310b1652c1b 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+@@ -2444,6 +2444,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 val shortCandidate27031=IntArray(2)
+                 val shortShot27031=Array(2){FloatArray(4)}
+                 val shortRead27031=Array(2){FloatArray(4)}
++                val shortRatio27036=FloatArray(2)
+                 val quarantine27029=if(optional.any{it.role==RawBurstFrameRole.HIGHLIGHT_SHORT})
+                     linkProgram(Iris27020SabreAuxiliaryShaders.shortQuarantine27029,"27029_short_quarantine") else 0
+                 val alignmentProgram = linkProgram(Iris27020SabreAuxiliaryShaders.shadowAlignment27024, "27024_gain_alignment")
+@@ -2489,6 +2490,16 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                         var flow = createConvertedAlignment(alignPyramids(referenceGrayPyramid,pyramid,referenceAlignmentProducts,
+                             frameIndex=frames.size+auxIndex,finalTileSupport=MgcSabreAlignmentOffset.tileSupport(kernelTuning.referenceSnr)))
+                         if(calibrationProgram27023!=0) {
++                            Iris27024StageDump.current()?.let { dump ->
++                                textureSpecs[flow.texture]?.let{spec->dump.capture("aux_${auxIndex}_precalibration_flow",flow.texture,spec.width,spec.height)}
++                                dump.text("aux_${auxIndex}_precalibration_flow_transform","scale=${flow.scaleX},${flow.scaleY} offset=${flow.offsetX},${flow.offsetY} role=${frame.role} ratio=$ratio frame=${frame.frameNumber} reference=${frames.first().frameNumber}")
++                                dump.floats("aux_${auxIndex}_precalibration_ref_black",refActual.blackLevels)
++                                dump.floats("aux_${auxIndex}_precalibration_alt_black",calibration.blackLevels)
++                                dump.floats("aux_${auxIndex}_precalibration_ref_shot",checkNotNull(refActualNoise).normalizedShotNoiseForShader(cfaPattern))
++                                dump.floats("aux_${auxIndex}_precalibration_ref_read",refActualNoise.normalizedReadNoiseForShader(cfaPattern))
++                                dump.floats("aux_${auxIndex}_precalibration_alt_shot",actual.normalizedShotNoiseForShader(cfaPattern))
++                                dump.floats("aux_${auxIndex}_precalibration_alt_read",actual.normalizedReadNoiseForShader(cfaPattern))
++                            }
+                             val cw=minOf(64,extractedWidth/8);val ch=minOf(48,extractedHeight/8)
+                             if(cw<1||ch<1){reject27021("calibration_geometry");continue}
+                             val moments=createTexture(cw*4,ch,GLES30.GL_RGBA32F,GLES30.GL_NEAREST)
+@@ -2604,6 +2615,8 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                         // Require local support. Only unobservable, not mismatched, cells can borrow
+                         // corroboration from nearby mutually unclipped samples with stable flow.
+                         val localWeight=createTexture(localW,localH,if(isShort)GLES30.GL_RG8 else GLES30.GL_R8,if(isShort)GLES30.GL_NEAREST else GLES30.GL_LINEAR)
++                        val connectedState27033=isShort&&localW.toLong()*localH<=1_000_000L
++                        val state27032=if(connectedState27033)createTexture(localW,localH,GLES30.GL_RGBA32F,GLES30.GL_NEAREST) else 0
+                         GLES30.glUseProgram(activeCorroborate27023)
+                         bindTexture(activeCorroborate27023,"uEvidence",0,support)
+                         bindTexture(activeCorroborate27023,"uFlow",1,flow.texture)
+@@ -2614,10 +2627,8 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                         }
+                         uniform2i(activeCorroborate27023,"uRawSize",width,height)
+                         uniform1i(activeCorroborate27023,"uShort",if(isShort)1 else 0)
+-                        val connectedState27033=isShort&&localW.toLong()*localH<=1_000_000L
+                         if(isShort)uniform1i(activeCorroborate27023,"uConnectedState27033",if(connectedState27033)1 else 0)
+                         if(connectedState27033){
+-                            val state27032=createTexture(localW,localH,GLES30.GL_RGBA32F,GLES30.GL_NEAREST)
+                             draw(activeCorroborate27023,localW,localH,intArrayOf(state27032))
+                             val evidence27032=readRgba32f(state27032,localW,localH,"27032 SHORT connected evidence")
+                             val connected27032=Iris27020SabreAuxiliaryShaders.connectedShort27032(evidence27032,localW,localH)
+@@ -2651,7 +2662,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                         renderSabreMerge(currentExtracted,flow,currentCovariance,mergeWeight27029,calibration,group[0],group[1],
+                             extractedWidth,extractedHeight,true,gatherProgram,if(isShort) 1 else 2,refActual,sharpnessRamp,
+                             if(isShort)null else gainSupport27024,if(isShort)null else noiseFrame27024(calibration,null,ratio))
+-                        if(isShort){shortCount27020++;maxShortRatio=max(maxShortRatio,ratio)}else gainCount27020++
++                        if(isShort){shortRatio27036[shortCount27020]=ratio;shortCount27020++;maxShortRatio=max(maxShortRatio,ratio)}else gainCount27020++
+                     } finally {
+                         releaseTexturesFrom(transient)
+                         GlesGpuScheduler.yieldToUiRenderer()
+@@ -2659,6 +2670,14 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 }
+                 if(shortCount27020+gainCount27020>0) {
+                     val hasShort=shortCount27020>0
++                    Iris27024StageDump.current()?.let{dump->
++                        dump.capture("normal_only_color27036",accumulatedColor,width,height)
++                        dump.capture("normal_only_gb27036",accumulatedWeightsGb,width,height,GLES30.GL_RG,GLES30.GL_HALF_FLOAT,4)
++                        if(gainCount27020>0){
++                            dump.capture("gain_accum_color27036",shadow[0],width,height)
++                            dump.capture("gain_accum_gb27036",shadow[1],width,height,GLES30.GL_RG,GLES30.GL_HALF_FLOAT,4)
++                        }
++                    }
+                     // Account for calculation WB and actual lens shading BEFORE integer Resolve.
+                     // This range is capture-private; NORMAL is still resolved at original precision.
+                     rangeScale27020=if(hasShort) 1f/(maxShortRatio*max(1f,calculationWhiteBalance.maxOrNull()?:1f)*
+@@ -2696,6 +2715,8 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                         uniform4fv(combineProgram,"uShortNoiseRead0",shortRead27031[0])
+                         uniform4fv(combineProgram,"uShortNoiseShot1",shortShot27031[second])
+                         uniform4fv(combineProgram,"uShortNoiseRead1",shortRead27031[second])
++                        uniform1f(combineProgram,"uShortRatio0",shortRatio27036[0])
++                        uniform1f(combineProgram,"uShortRatio1",shortRatio27036[second])
+                     }
+                     draw(combineProgram,width,height,if(hasShort)intArrayOf(scene27020,evidence27020,shortScene27020)else intArrayOf(scene27020,evidence27020))
+                     Iris27024StageDump.current()?.let{dump->
+@@ -2816,7 +2837,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                     -demosaicBlendRange*frames.size,SABRE_DEMOSAIC_BLEND_END/demosaicBlendRange,
+                     demosaicWhiteLevel*sabreResolveParameters.demosaicSharpness)
+                 releaseTexturesFrom(shortResolveStart)
+-                val horizontal27029=createTexture(width,height,GLES30.GL_R16F,GLES30.GL_NEAREST)
++                val horizontal27029=createTexture(width,height,GLES30.GL_RG16F,GLES30.GL_NEAREST)
+                 val horizontalProgram27029=linkProgram(Iris27020SabreAuxiliaryShaders.shortConfidenceHorizontal27029,"27029_short_confidence_horizontal")
+                 GLES30.glUseProgram(horizontalProgram27029)
+                 bindTexture(horizontalProgram27029,"uNormalResolved",0,resolvedRgb)
+@@ -2827,10 +2848,10 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 draw(horizontalProgram27029,width,height,intArrayOf(horizontal27029))
+                 hdrExport27020=createTexture(width,height,GLES30.GL_RGBA16F,GLES30.GL_NEAREST)
+                 val program=linkProgram(Iris27020SabreAuxiliaryShaders.shortLayer27023,"27029_aux_short_layer")
++                val rawClipFallback27032=createTexture(width,height,GLES30.GL_R8,GLES30.GL_NEAREST)
+                 GLES30.glUseProgram(program)
+                 bindTexture(program,"uShortResolved",0,shortResolved)
+                 bindTexture(program,"uHorizontalConfidence",1,horizontal27029)
+-                val rawClipFallback27032=createTexture(width,height,GLES30.GL_R8,GLES30.GL_NEAREST)
+                 bindTexture(program,"uReferenceEvidence27032",2,evidence27020)
+                 uniform2i(program,"uRedSite27032",cfaPattern and 1,(cfaPattern shr 1) and 1)
+                 draw(program,width,height,intArrayOf(hdrExport27020,rawClipFallback27032))
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt
+index 829a53af3e7b4727edb56322ae8e39c76132ade3..21b1d14e1c92dcfa638008ab59566e303c7ed241 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt
+@@ -502,7 +502,11 @@ internal object Iris27020SabreAuxiliaryShaders {
+         text=replaceOnce(text,"float refEnergy=0.0,altEnergy=0.0;","float refEnergy=0.0,altEnergy=0.0;\nfloat centerClip=0.0,centerCompatible=0.0,clipConflict=0.0;")
+         text=replaceOnce(text,"vec4 peak=max(max(a0,a1),max(a2,a3));", """
+             vec4 peak=max(max(a0,a1),max(a2,a3));
+-            if(i==0 && all(lessThan(peak,vec4(0.95))) && all(greaterThanEqual(alt,vec4(0.0))))oCandidate=alt;
++            if(i==0 && all(greaterThanEqual(alt,vec4(0.0))) && !any(isnan(alt)) && !any(isinf(alt))){
++                // Partial observation: negative <= -2 encodes a clipped lower bound.
++                // -1 remains unavailable; all nonnegative preserves the old full-observation contract.
++                oCandidate=mix(alt,-alt-2.0,greaterThanEqual(peak,vec4(0.95)));
++            }
+         """.trimIndent())
+         text=replaceOnce(text,"if(ref[c]>.95||peak[c]>.95||ref[c]<0.001||alt[c]<0.0)continue;", """
+             // A saturated NORMAL sample is a censored lower bound, not a failed
+@@ -523,6 +527,8 @@ internal object Iris27020SabreAuxiliaryShaders {
+             // Unclipped phases may still provide equality evidence (G=1);
+             // a disagreement on those phases remains a veto.
+             if(clipConflict>0.0){oEvidence=vec4(0,1,0,2);oCandidate=vec4(-1);return;}
++            // A partial witness cannot be used if the observable NORMAL comparison disagrees.
++            if(any(lessThanEqual(oCandidate,vec4(-2.0))) && observable>=0.5 && confidence<0.85)oCandidate=vec4(-1);
+             float state=((observable<0.5 || confidence>=0.85) && centerClip>0.0 && centerCompatible==centerClip && all(greaterThanEqual(oCandidate,vec4(0))))?3.0:1.0;
+             oEvidence=uShort?vec4(confidence,observable,clamp(textureSpan,0.0,1.0),state):
+         """.trimIndent())
+@@ -547,6 +553,8 @@ internal object Iris27020SabreAuxiliaryShaders {
+             uniform vec4 uShortNoiseRead0;
+             uniform vec4 uShortNoiseShot1;
+             uniform vec4 uShortNoiseRead1;
++            uniform float uShortRatio0;
++            uniform float uShortRatio1;
+         """.trimIndent())
+         // A true clipped phase must not become a falsely dark hole. The conservative
+         // lower-bound transition operates continuously over the existing cutoff.
+@@ -567,6 +575,32 @@ internal object Iris27020SabreAuxiliaryShaders {
+             float confidence=max(c0,c1);
+             if(borrowed0||borrowed1){
+                 confidence=(uHasSecondShort && c0>0.0 && c1>0.0)?min(c0,c1):0.0;
++                // Preserve the original two-frame rule except when the brighter SHORT
++                // is partially censored and independently corroborates the darker one.
++                // A zero-confidence frame cannot add weight. The darker frame still
++                // requires its existing connected support and valid gather denominator.
++                if(uHasSecondShort && ((c0==0.0 && c1>0.0 && borrowed1 && uShortRatio1>uShortRatio0) ||
++                    (c1==0.0 && c0>0.0 && borrowed0 && uShortRatio0>uShortRatio1))){
++                    bool firstBright=c0==0.0;
++                    vec4 bright=firstBright?texelFetch(uShortCandidate0,center,0):texelFetch(uShortCandidate1,center,0);
++                    vec4 dark=firstBright?texelFetch(uShortCandidate1,center,0):texelFetch(uShortCandidate0,center,0);
++                    bvec4 censored=lessThanEqual(bright,vec4(-2.0));
++                    if(all(greaterThanEqual(dark,vec4(0))) && !any(isnan(dark)) && !any(isinf(dark)) &&
++                        !any(isnan(bright)) && !any(isinf(bright)) && any(censored)){
++                        vec4 measured=mix(bright,-bright-2.0,censored);
++                        vec4 bs=firstBright?uShortNoiseShot0:uShortNoiseShot1;
++                        vec4 br=firstBright?uShortNoiseRead0:uShortNoiseRead1;
++                        vec4 ds=firstBright?uShortNoiseShot1:uShortNoiseShot0;
++                        vec4 dr=firstBright?uShortNoiseRead1:uShortNoiseRead0;
++                        vec4 tol=4.0*sqrt(max(bs*measured+br+ds*dark+dr,vec4(1e-10)))+0.035*max(measured,dark)+0.001;
++                        int independent=0;bool agrees=true;
++                        for(int j=0;j<4;j++){
++                            if(censored[j]){if(dark[j]+tol[j]<measured[j])agrees=false;}
++                            else {if(bright[j]<0.0 || abs(dark[j]-measured[j])>tol[j])agrees=false;else independent++;}
++                        }
++                        if(agrees && independent>=2)confidence=firstBright?c1:c0;
++                    }
++                }
+             }
+             // The accumulated weight is a noise-weighted denominator, not a
+             // probability. Do not suppress valid bright SHORT simply because its
+@@ -716,17 +750,18 @@ internal object Iris27020SabreAuxiliaryShaders {
+         #version 300 es
+         precision highp float; precision highp int; precision highp sampler2D;
+         uniform sampler2D uClipFallback27032;
+-        layout(location=0) out float oFallback;
++        layout(location=0) out vec2 oFallback;
+         void main(){
+             ivec2 p=ivec2(gl_FragCoord.xy),size=textureSize(uClipFallback27032,0);
+-            float a=texelFetch(uClipFallback27032,p,0).r;
++            float localFallback=texelFetch(uClipFallback27032,p,0).r;
++            float a=localFallback;
+             for(int d=1;d<=6 && a<1.;d++){
+                 float w=1.-smoothstep(0.,7.,float(d));
+                 float nearFallback=max(texelFetch(uClipFallback27032,clamp(p+ivec2(d,0),ivec2(0),size-1),0).r,
+                     texelFetch(uClipFallback27032,clamp(p-ivec2(d,0),ivec2(0),size-1),0).r);
+                 a=max(a,w*nearFallback);
+             }
+-            oFallback=a;
++            oFallback=vec2(a,localFallback);
+         }
+     """.trimIndent()
+ 
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27023RawCalibration.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27023RawCalibration.kt
+index d37be53994ae0b8403b1790903da4ef6895baf86..ddb075d703906d5ce601664d40a93ae114d036a5 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27023RawCalibration.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27023RawCalibration.kt
+@@ -146,7 +146,7 @@ internal object Iris27023RawCalibration {
+      * All thresholds here are conservative Iris trial bounds, not ArkCam parity claims.
+      * A phase-specific slope or weak fit is not safe to repair as exposure.
+      */
+-    fun qualify(samples: FloatArray, ratio: Float, refShot: FloatArray, refRead: FloatArray,
++    private fun qualifyIndependent27030(samples: FloatArray, ratio: Float, refShot: FloatArray, refRead: FloatArray,
+                 auxShot: FloatArray, auxRead: FloatArray, gridWidth27031:Int = 0): Qualified {
+         val old=qualifyMetadata(samples,ratio,refShot,refRead,auxShot,auxRead)
+         if(old.estimate!=null || old.modes.none{it.contains("exposure_response_mismatch")})return old
+@@ -206,6 +206,115 @@ internal object Iris27023RawCalibration {
+         if(ratio*common>=1.0)return Qualified(null,old.modes+"27030:role_invalid")
+         return Qualified(Estimate(offsets,shots,reads,measured,common.toFloat()),modes+"27030:common_response=$common")
+     }
++    /** GAIN only. Leave every already-qualified independent fit unchanged. A failed
++     * common response fit can be replaced only by a physically common, four-phase
++     * model independently verified in both disjoint spatial block folds. */
++    fun qualify(samples: FloatArray, ratio: Float, refShot: FloatArray, refRead: FloatArray,
++                auxShot: FloatArray, auxRead: FloatArray, gridWidth27031:Int = 0): Qualified {
++        val original=qualifyIndependent27030(samples,ratio,refShot,refRead,auxShot,auxRead,gridWidth27031)
++        if(original.estimate!=null || original.modes.none{it.contains("27030:phase_response_disagreement")||it.startsWith("27030:nonlinear_phase")||it.startsWith("27030:uncertain_phase")})return original
++        val fit=sharedResponse27036(samples,ratio,refShot,refRead,auxShot,auxRead,gridWidth27031)
++        return if(fit==null)original.copy(modes=original.modes+"27036:shared_response_unqualified")
++        else Qualified(fit,original.modes+"27036:shared_response_crossvalidated=${fit.exposureCorrection27030}")
++    }
++    private data class SharedPatch27036(val blockX:Int,val blockY:Int,val rows:List<Row>)
++    private fun quantile27036(values:List<Double>,q:Double):Double {
++        val s=values.sorted();val t=q*(s.size-1);val i=t.toInt();return s[i]+(s[min(i+1,s.lastIndex)]-s[i])*(t-i)
++    }
++    private fun solveShared27036(a:Array<DoubleArray>,b:DoubleArray):DoubleArray? {
++        val n=b.size;val m=Array(n){i->DoubleArray(n+1){j->if(j==n)b[i]else a[i][j]}}
++        for(i in 0 until n){
++            val pivot=(i until n).maxByOrNull{abs(m[it][i])}?:return null
++            if(abs(m[pivot][i])<1e-16||!m[pivot][i].isFinite())return null
++            val tmp=m[i];m[i]=m[pivot];m[pivot]=tmp
++            val d=m[i][i];for(j in i..n)m[i][j]/=d
++            for(k in 0 until n)if(k!=i){val f=m[k][i];for(j in i..n)m[k][j]-=f*m[i][j]}
++        }
++        return DoubleArray(n){m[it][n]}.takeIf{it.all{v->v.isFinite()}}
++    }
++    internal fun sharedResponse27036(samples:FloatArray,ratio:Float,refShot:FloatArray,refRead:FloatArray,
++        auxShot:FloatArray,auxRead:FloatArray,gridWidth:Int):Estimate? {
++        if(!ratio.isFinite()||ratio<=0f||ratio>=1f||gridWidth<8||samples.size%16!=0||samples.size/16%gridWidth!=0||
++            listOf(refShot,refRead,auxShot,auxRead).any{it.size!=4||it.any{v->!v.isFinite()||v<0f}}||refShot.any{it<=0f}||auxShot.any{it<=0f})return null
++        val maps=Array(4){c->phaseRows(samples,c,refShot,refRead,auxShot,auxRead).associateBy{it.patch}}
++        val patches=maps[0].keys.sorted().mapNotNull{i->
++            val rows=maps.mapNotNull{it[i]};if(rows.size!=4)null else SharedPatch27036((i%gridWidth)/4,(i/gridWidth)/4,rows)
++        }
++        fun block(p:SharedPatch27036)=p.blockX to p.blockY
++        fun residual(row:Row,c:Int,p:DoubleArray):Double {
++            val g=ratio.toDouble()*p[0]/(1-p[c+1]);val d=g*(row.y-p[c+1])-row.x
++            return d/sqrt(max((row.vr+g*g*row.va)/64,1e-20))
++        }
++        fun fit(group:List<SharedPatch27036>):DoubleArray? {
++            val blocks=group.groupBy(::block)
++            if(group.size<96||blocks.size<8)return null
++            for(c in 0..3){val x=group.map{it.rows[c].x};if(quantile27036(x,.9)-quantile27036(x,.1)<8*sqrt(median(group.map{it.rows[c].vr})/64))return null}
++            val blockWeights=blocks.mapValues{(_,v)->sqrt(group.size.toDouble()/blocks.size/v.size)}
++            fun cost(p:DoubleArray):Double=group.sumOf{patch->val w=checkNotNull(blockWeights[block(patch)]);patch.rows.indices.sumOf{c->
++                val a=abs(w*residual(patch.rows[c],c,p));if(a<=1.5).5*a*a else 1.5*(a-.75)
++            }}
++            var p=doubleArrayOf(1.0,0.0,0.0,0.0,0.0);var last=cost(p)
++            repeat(60){
++                val normal=Array(5){DoubleArray(5)};val rhs=DoubleArray(5)
++                for(patch in group){val bw=checkNotNull(blockWeights[block(patch)])
++                    for(c in 0..3){
++                        val row=patch.rows[c];val o=p[c+1];val g=ratio.toDouble()*p[0]/(1-o)
++                        val delta=g*(row.y-o)-row.x;val sig=sqrt(max((row.vr+g*g*row.va)/64,1e-20))
++                        val z=bw*delta/sig;val ww=min(1.0,1.5/max(abs(z),1e-12))
++                        val dg0=g/p[0];val dgo=g/(1-o)
++                        // Exact derivatives, including transport of the physical noise variance.
++                        val d0=bw*(dg0*(row.y-o)/sig-delta*g*dg0*row.va/(64*sig*sig*sig))
++                        val dc=bw*((dgo*(row.y-o)-g)/sig-delta*g*dgo*row.va/(64*sig*sig*sig))
++                        if(!z.isFinite()||!d0.isFinite()||!dc.isFinite())return null
++                        val j=c+1;normal[0][0]+=ww*d0*d0;normal[0][j]+=ww*d0*dc;normal[j][0]+=ww*dc*d0;normal[j][j]+=ww*dc*dc
++                        rhs[0]-=ww*d0*z;rhs[j]-=ww*dc*z
++                    }
++                }
++                for(j in 0..4)normal[j][j]+=max(1e-10,normal[j][j]*1e-10)
++                val step=solveShared27036(normal,rhs)?:return null
++                var factor=1.0;var accepted=false
++                for(trial in 0..17){
++                    val next=DoubleArray(5){j->(p[j]+factor*step[j]).coerceIn(if(j==0).85 else -.01,if(j==0)1.15 else .01)}
++                    val value=cost(next)
++                    if(value.isFinite()&&value<=last){
++                        val change=last-value;p=next;last=value;accepted=true
++                        if(change<=1e-8*max(1.0,last))return p
++                        break
++                    }
++                    factor*=.5
++                }
++                if(!accepted)return if(step.maxOf{abs(it)}<1e-7)p else null
++            }
++            return null
++        }
++        val bw=(gridWidth+3)/4;val bh=(samples.size/16/gridWidth+3)/4
++        fun validate(group:List<SharedPatch27036>,p:DoubleArray):Boolean {
++            if(group.size<96||p[0]*ratio>=1.0)return false
++            val z=group.associateWith{patch->DoubleArray(4){c->residual(patch.rows[c],c,p)}}
++            if(z.values.any{it.any{v->!v.isFinite()}}||z.values.count{it.all{v->abs(v)<=3.5}}<.75*group.size)return false
++            fun blockResiduals(sub:List<SharedPatch27036>,c:Int,minCount:Int)=sub.groupBy(::block).values.filter{it.size>=minCount}.map{b->median(b.map{checkNotNull(z[it])[c]})}
++            fun bias(b:List<Double>,limit:Double,checkScatter:Boolean=false):Boolean {
++                if(b.size<8)return false;val mid=median(b);val scatter=1.4826*median(b.map{abs(it-mid)})
++                return abs(mid)<=limit*max(1.0,scatter)*1.2533/sqrt(b.size.toDouble())&&(!checkScatter||scatter<=2.5)
++            }
++            for(c in 0..3){
++                if(!bias(blockResiduals(group,c,3),3.0,true)||median(group.map{abs(checkNotNull(z[it])[c])})>2.0)return false
++                val x=group.map{it.rows[c].x};val cuts=DoubleArray(5){quantile27036(x,it/4.0)}
++                for(i in 0..3)if(!bias(blockResiduals(group.filter{it.rows[c].x in cuts[i]..cuts[i+1]},c,1),3.5))return false
++                for(sub in listOf(group.filter{it.blockY<bh/2},group.filter{it.blockY>=bh/2},group.filter{it.blockX<bw/2},group.filter{it.blockX>=bw/2})){
++                    val b=blockResiduals(sub,c,3);if(b.size>=8&&!bias(b,3.5))return false
++                }
++            }
++            return true
++        }
++        val folds=Array(2){i->patches.filter{(it.blockX+it.blockY)%2==i}}
++        val a=fit(folds[0])?:return null;val b=fit(folds[1])?:return null
++        if(!validate(folds[1],a)||!validate(folds[0],b))return null
++        val p=DoubleArray(5){(a[it]+b[it])*.5}
++        if(!validate(patches,p))return null
++        return Estimate(FloatArray(4){p[it+1].toFloat()},auxShot.copyOf(),auxRead.copyOf(),BooleanArray(4),p[0].toFloat())
++    }
++
+     /** SHORT only: use a single measured exposure ratio, never per-channel gains or
+      * a fitted black offset. Require separated flat, jointly unclipped Bayer patches,
+      * common response in all four phases and low spatial scatter. A failed estimate
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/MultiFrameStacker.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/MultiFrameStacker.kt
+index 07d91122ff72592e885002914713f629711c24de..9096c1d113a131b006211c51f127e6772c23b502 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/MultiFrameStacker.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/MultiFrameStacker.kt
+@@ -69,7 +69,7 @@ data class GpuLinearRgbSource(
+     val storage: GpuLinearRgbStorage = GpuLinearRgbStorage.RGBA16UI,
+     val auxiliaryShortLayer27023: Int = 0,
+     val auxiliaryRangeScale27023: Float = 1f,
+-    /** R16F feathered all-phase NORMAL clipping fallback, aligned to the resolved SHORT layer. */
++    /** RG16F feathered and local all-phase NORMAL clipping fallback, aligned to resolved SHORT. */
+     val auxiliaryClipFallback27032: Int = 0,
+     /** Selected NORMAL sensor saturation mask, independent of SHORT admission. */
+     val normalClip27035: Int = 0,
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27023AuxiliaryLateResolve.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27023AuxiliaryLateResolve.kt
+index 1f7edf06a32af3f80e52dabb59d9954f6c8518fb..97802c16f45196f0ded5bbae244e7328bb1800d6 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27023AuxiliaryLateResolve.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27023AuxiliaryLateResolve.kt
+@@ -21,7 +21,8 @@ internal object Iris27023AuxiliaryLateResolve {
+         if(accepted27034)blended=mix(normal,h.rgb,clamp(h.a,0.,1.));
+         // Alpha is capture-private provenance, not image opacity. The linear RGB
+         // decode restores opaque alpha; only the final scene carrier reads this field.
+-        float fallback=texelFetch(uClipFallback27032,p,0).r;
++        vec2 fallbackPair=texelFetch(uClipFallback27032,p,0).rg;
++        float fallback=fallbackPair.r;
+         ivec2 size=textureSize(uClipFallback27032,0);
+         for(int d=1;d<=6 && fallback<1.;d++){
+             float w=1.-smoothstep(0.,7.,float(d));
+@@ -29,12 +30,23 @@ internal object Iris27023AuxiliaryLateResolve {
+                 texelFetch(uClipFallback27032,clamp(p-ivec2(0,d),ivec2(0),size-1),0).r);
+             fallback=max(fallback,w*nearFallback);
+         }
+-        vec4 v=clamp(vec4(blended,fallback),0.,1.);
+-        // Preserve every positive fallback half-bit exactly. Negative values are
+-        // reserved for independently accepted SHORT; no ordinary RGB reader uses alpha.
+-        if(fallback==0.0 && accepted27034)v.a=-clamp(h.a,0.,1.);
+-        uint rg=packHalf2x16(v.rg),ba=packHalf2x16(v.ba);
+-        oColor=uvec4(rg&65535u,rg>>16,ba&65535u,ba>>16);}
++        vec3 v=clamp(blended,0.,1.);
++        // Keep both recovery and unresolved clipping in the capture-private word.
++        // Unrecovered pixels retain the exact legacy nonnegative half-float fallback.
++        // Recovered pixels carry a marker, 7-bit accepted alpha and 8-bit residual
++        // fallback. Quantize fallback conservatively upward; retain the local veto.
++        uint evidence=packHalf2x16(vec2(fallback,0.0))&65535u;
++        if(accepted27034){
++            float accepted=clamp(h.a,0.,1.);
++            // Preserve the local veto and the attenuated neighborhood risk, for
++            // chroma confidence only. It must never select another luminance curve.
++            float residual=max(fallbackPair.g,fallback*(1.-accepted));
++            uint qa=uint(clamp(ceil(accepted*127.0),1.0,127.0));
++            uint qf=uint(clamp(ceil(residual*255.0),0.0,255.0));
++            evidence=32768u|(qa<<8)|qf;
++        }
++        uint rg=packHalf2x16(v.rg),b=packHalf2x16(vec2(v.b,0.0));
++        oColor=uvec4(rg&65535u,rg>>16,b&65535u,evidence);}
+     """.trimIndent()
+     fun render(quad: RawFullscreenQuad, normal: Int, shortLayer: Int, clipFallback27032: Int, target: Int, width: Int, height: Int, scale: Float) {
+         require(clipFallback27032 != 0 && clipFallback27032 != target && normal != 0 && shortLayer != 0 && target != 0 && normal != target && shortLayer != target && scale.isFinite() && scale > 0f && scale < 1f)
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
+index 765756368c2252eeddde3530e9bdeacf0541f03b..4eb043635d297b2899c94059b8e9f8c7cbfae670 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
+@@ -2,6 +2,9 @@ package com.hinnka.mycamera.processor.experimentc.original129.raw
+ 
+ import android.content.Context
+ import android.graphics.Bitmap
++import android.graphics.Rect
++import com.hinnka.mycamera.processor.experimentc.original129.processor.RawStackFrame
++import com.hinnka.mycamera.processor.experimentc.original129.processor.RawBurstFrameRole
+ import android.opengl.EGL14
+ import android.opengl.GLES30
+ import com.hinnka.mycamera.processor.experimentc.original129.utils.DngCaptureDiagnostics
+@@ -26,15 +29,16 @@ internal class Iris27024StageDump private constructor(
+ ) {
+     private val manifest=ArrayList<String>()
+     private var bytes=0L
++    private var replayRawBytes27036=0L
+     private var sequence=0
+     private val gainTableWitnesses=java.util.IdentityHashMap<DngProfileGainTableMap,String>()
+     private var handedOff=false
+     // Normalized sensor-coordinate diagnostic regions. Exact rectangular readbacks
+     // (not resized images), plus whole-frame low-resolution confidence/flow maps.
+     private var regions=listOf(0.5f to 0.5f,0.25f to 0.25f,0.75f to 0.75f)
+-    fun referenceRegions(source:ByteBuffer,w:Int,h:Int,white:Int){
++    fun referenceRegions(source:ByteBuffer,w:Int,h:Int,white:Int,originX:Int=0,originY:Int=0,spanW:Int=w,spanH:Int=h){
+         try{
+-            if(w<=0||h<=0||white<=0)return
++            if(w<=0||h<=0||white<=0||originX<0||originY<0||spanW<2||spanH<2||originX+spanW>w||originY+spanH>h)return
+             val b=source.duplicate().order(ByteOrder.nativeOrder());val start=b.position()
+             if(w.toLong()*h*2!=b.remaining().toLong())return
+             val candidates=ArrayList<Triple<Int,Float,Float>>()
+@@ -43,17 +47,17 @@ internal class Iris27024StageDump private constructor(
+             var dark=Int.MAX_VALUE;var darkPoint=0.5f to 0.5f
+             for(by in 0 until 6)for(bx in 0 until 8){
+                 var best=-1;var px=0;var py=0
+-                val x0=(bx*w/8) and -2;val y0=(by*h/6) and -2
+-                val x1=minOf(w-1,(bx+1)*w/8);val y1=minOf(h-1,(by+1)*h/6)
++                val x0=(bx*spanW/8) and -2;val y0=(by*spanH/6) and -2
++                val x1=minOf(spanW-1,(bx+1)*spanW/8);val y1=minOf(spanH-1,(by+1)*spanH/6)
+                 for(y in y0 until y1 step 16)for(x in x0 until x1 step 16){
+-                    val i=start+2*(y*w+x);val a=b.getShort(i).toInt() and 65535;val c=b.getShort(i+2).toInt() and 65535
++                    val i=start+2*((originY+y)*w+originX+x);val a=b.getShort(i).toInt() and 65535;val c=b.getShort(i+2).toInt() and 65535
+                     val d=b.getShort(i+2*w).toInt() and 65535;val e=b.getShort(i+2*w+2).toInt() and 65535
+                     val peak=maxOf(minOf(a,c),minOf(d,e),minOf(a,d),minOf(c,e))
+                     if(peak>best){best=peak;px=x;py=y}
+                     val mean=(a+c+d+e)/4
+-                    if(mean<dark){dark=mean;darkPoint=(x+1f)/w to (y+1f)/h}
++                    if(mean<dark){dark=mean;darkPoint=(x+1f)/spanW to (y+1f)/spanH}
+                 }
+-                if(best>=0)candidates.add(Triple(best,(px+1f)/w,(py+1f)/h))
++                if(best>=0)candidates.add(Triple(best,(px+1f)/spanW,(py+1f)/spanH))
+             }
+             val selected=ArrayList<Pair<Float,Float>>()
+             for(v in candidates.sortedByDescending{it.first}){
+@@ -63,33 +67,70 @@ internal class Iris27024StageDump private constructor(
+             }
+             selected.add(darkPoint);selected.add(0.5f to 0.5f)
+             regions=selected.distinct()
+-            text("diagnostic_regions","sensor ${w}x$h white=$white exact ROI centers=${regions.joinToString()} ; rendering geometry in each entry, orientation may differ from final rotated JPEG")
++            text("diagnostic_regions","sensor ${w}x$h selectedCrop=$originX,$originY,$spanW,$spanH white=$white exact ROI centers=${regions.joinToString()} ; rendering geometry in each entry, orientation may differ from final rotated JPEG")
+         }catch(e:Exception){manifest.add("SKIPPED\treference_regions\t${e.message}")}
+     }
+-    fun rawRegions(name:String,source:ByteBuffer,w:Int,h:Int,layout:String){
++    fun rawRegions(name:String,source:ByteBuffer,w:Int,h:Int,layout:String,originX:Int=0,originY:Int=0,spanW:Int=w,spanH:Int=h){
+         val b=source.duplicate().order(ByteOrder.nativeOrder());val start=b.position()
+         if(w<2||h<2||w.toLong()*h*2!=b.remaining().toLong()){
+             manifest.add("SKIPPED\t$name\tRAW layout mismatch");return
+         }
+-        val rw=minOf(w,192) and -2;val rh=minOf(h,192) and -2
++        require(originX>=0&&originY>=0&&spanW>=2&&spanH>=2&&originX+spanW<=w&&originY+spanH<=h)
++        val rw=minOf(spanW,192) and -2;val rh=minOf(spanH,192) and -2
+         for((i,q) in regions.withIndex()){
+-            val x=((q.first*w-rw/2).toInt().coerceIn(0,w-rw)) and -2
+-            val y=((q.second*h-rh/2).toInt().coerceIn(0,h-rh)) and -2
++            val x=originX+(((q.first*spanW-rw/2).toInt().coerceIn(0,spanW-rw)) and -2)
++            val y=originY+(((q.second*spanH-rh/2).toInt().coerceIn(0,spanH-rh)) and -2)
+             stage("${name}_roi$i",rw.toLong()*rh*2,"RAW16 native packed ROI x=$x y=$y ${rw}x$rh full=${w}x$h $layout"){out->
+                 val row=ByteArray(rw*2)
+                 for(j in 0 until rh){b.position(start+2*((y+j)*w+x));b.get(row);out.write(row)}
+             }
+         }
+     }
++    /** Capture the exact selected RAW reference and auxiliary inputs before any consumer closes them.
++     * Full RAW replay data is opt-in only, bounded separately from the existing stage budget.
++     * A complete group is requested only if it fits; actual write failures are marked explicitly. */
++    fun selectedRaw27036(frames:List<RawStackFrame>,bounds:Rect,white:Int){
++        try {
++            val ref=frames.first();require(ref.role==RawBurstFrameRole.NORMAL)
++            val selected=frames.filter{it===ref||it.role!=RawBurstFrameRole.NORMAL}
++            require(bounds.left>=0&&bounds.top>=0&&bounds.width()>=2&&bounds.height()>=2)
++            val planes=selected.map { f ->
++                val image=f.image;val p=image.planes.single();val b=p.buffer.duplicate().order(ByteOrder.nativeOrder())
++                require(bounds.right<=image.width&&bounds.bottom<=image.height&&p.pixelStride==2&&p.rowStride==image.width*2&&b.remaining().toLong()==image.width.toLong()*image.height*2)
++                b
++            }
++            val w=ref.image.width;val h=ref.image.height
++            text("selected_reference27036","frame=${ref.frameNumber} timestamp=${ref.sensorTimestampNs} sourceBounds=${bounds.left},${bounds.top},${bounds.width()},${bounds.height()} auxCount=${selected.size-1}")
++            referenceRegions(planes.first(),w,h,white,bounds.left,bounds.top,bounds.width(),bounds.height())
++            val total=planes.sumOf{it.remaining().toLong()}
++            val full=selected.size>1&&total<=MAX_REPLAY_RAW_BYTES27036-replayRawBytes27036&&dir.usableSpace>=total+MAX_BYTES+RESERVE_BYTES
++            var complete=full
++            for((i,f) in selected.withIndex()){
++                val b=planes[i];val name="selected_raw_${i}_${f.frameNumber}"
++                val layout="role=${f.role} timestamp=${f.sensorTimestampNs} ssNs=${f.exposureTimeNs} iso=${f.sensitivityIso} exposureProduct=${f.exposureProduct} sourceBounds=${bounds.left},${bounds.top},${bounds.width()},${bounds.height()}"
++                rawRegions(name,b,f.image.width,f.image.height,layout,bounds.left,bounds.top,bounds.width(),bounds.height())
++                if(full){
++                    val before=replayRawBytes27036
++                    val copy=b.duplicate()
++                    stage("${name}_full",copy.remaining().toLong(),"RAW16 native full=${f.image.width}x${f.image.height} $layout",replayRaw27036=true){out->
++                        val chunk=ByteArray(256*1024);while(copy.hasRemaining()){val n=minOf(copy.remaining(),chunk.size);copy.get(chunk,0,n);out.write(chunk,0,n)}
++                    }
++                    if(replayRawBytes27036-before!=b.remaining().toLong())complete=false
++                }
++            }
++            text("selected_raw_replay_status27036","fullRawGroupComplete=$complete requested=$full frames=${selected.size} totalBytes=$total capBytes=$MAX_REPLAY_RAW_BYTES27036; stage maps remain bounded ROIs")
++        }catch(e:Exception){manifest.add("SKIPPED\tselected_raw27036\t${e.message}")}
++        catch(e:OutOfMemoryError){manifest.add("SKIPPED\tselected_raw27036\tmemory limit")}
++    }
+     fun coroutineContext():CoroutineContext = active.asContextElement(this)+DngCaptureDiagnostics.context(dir.name)
+-    private fun stage(name:String, size:Long, layout:String, writer:(OutputStream)->Unit) {
++    private fun stage(name:String, size:Long, layout:String, replayRaw27036:Boolean=false, writer:(OutputStream)->Unit) {
+         val filename="%04d_%s.bin".format(java.util.Locale.ROOT,++sequence,name.replace(Regex("[^A-Za-z0-9_.-]"),"_"))
+         val file=File(dir,filename)
+         try {
+-            check(size>=0 && bytes+size<=MAX_BYTES-(if(layout=="UTF-8"||name=="capture_log")0L else 1024L*1024) && dir.usableSpace>=size+RESERVE_BYTES) { "scratch limit" }
++            check(size>=0 && (if(replayRaw27036)replayRawBytes27036+size<=MAX_REPLAY_RAW_BYTES27036 else bytes+size<=MAX_BYTES-(if(layout=="UTF-8"||name=="capture_log")0L else 1024L*1024)) && dir.usableSpace>=size+RESERVE_BYTES) { "scratch limit" }
+             file.outputStream().buffered(256*1024).use(writer)
+             check(file.length()==size) { "incomplete stage" }
+-            bytes+=size;manifest.add("$filename	$size	$layout")
++            if(replayRaw27036)replayRawBytes27036+=size else bytes+=size;manifest.add("$filename	$size	$layout")
+         }catch(e:Exception){file.delete();manifest.add("SKIPPED	$name	${e.message}")}
+         catch(e:OutOfMemoryError){file.delete();manifest.add("SKIPPED	$name	memory limit")}
+     }
+@@ -152,10 +193,10 @@ internal class Iris27024StageDump private constructor(
+                 originX:Int=0,originY:Int=0,spanW:Int=width,spanH:Int=height,fullW:Int=width,fullH:Int=height){
+         if(texture==0 || width<=0 || height<=0)return
+         val auxMap=name.startsWith("aux_") && (name.endsWith("_flow")||name.endsWith("_support")||name.endsWith("_short_observation")||name.endsWith("_accepted_weight")||name.endsWith("_quarantined_weight"))
+-        val stageRaster=name in setOf("normal_gain_scene","short_scene","aux_evidence","01_resolved","02_denoised","03_chroma_cleanup","04_post_auxiliary_resolve","short_resolved_feathered_rgba") ||
++        val stageRaster=name in setOf("normal_gain_scene","normal_only_color27036","normal_only_gb27036","gain_accum_color27036","gain_accum_gb27036","short_scene","aux_evidence","01_resolved","02_denoised","03_chroma_cleanup","04_post_auxiliary_resolve","short_resolved_feathered_rgba") ||
+             name.startsWith("profile_rgb_before_pgtm_")||name.startsWith("pgtm_adobe_fused_")||name.startsWith("encoded_before_sharpen_")
+         if(!auxMap&&!stageRaster&&name!="normal_coverage")return
+-        if(width.toLong()*height*bpp<=256L*1024 && (auxMap||name=="normal_coverage")){
++        if(width.toLong()*height*bpp<=(if(auxMap&&name.endsWith("_flow"))1024L*1024 else 256L*1024) && (auxMap||name=="normal_coverage")){
+             captureRegion(name,texture,width,height,0,0,width,height,format,type,bpp,originX,originY,spanW,spanH,fullW,fullH);return
+         }
+         val rw=minOf(192,width);val rh=minOf(192,height)
+@@ -197,7 +238,7 @@ internal class Iris27024StageDump private constructor(
+         if(handedOff)return
+         try{
+             buffer("capture_log",ByteBuffer.wrap(DngCaptureDiagnostics.makerNote(extraFacts = emptyMap())),"Photon capture log")
+-            File(dir,"manifest.txt").writeText("schema=27032-v1\nselected exact reference/auxiliary RAW16 ROIs; full metadata; exact stage ROIs, gain-table row witnesses and bounded small maps; no full RAW frames, full gain tables or full intermediate rasters\nentries: filename,bytes,layout\n"+manifest.joinToString("\n"))
++            File(dir,"manifest.txt").writeText("schema=27036-v1\nactual selected processing reference/auxiliary RAW16 ROIs and opt-in bounded full RAW group when available; full metadata; exact stage ROIs, gain-table row witnesses and bounded small maps; no full gain tables or full intermediate rasters\nentries: filename,bytes,layout\n"+manifest.joinToString("\n"))
+             // Commit the private staging directory only after actual JPEG publication.
+             // The service can recover this marker after a process restart.
+             val marker=File(dir,".ready.tmp")
+@@ -217,6 +258,7 @@ internal class Iris27024StageDump private constructor(
+     companion object{
+         const val KEY="pref_iris_27024_intermediate_dump"
+         private const val MAX_BYTES=44L*1024*1024
++        private const val MAX_REPLAY_RAW_BYTES27036=192L*1024*1024
+         internal const val RESERVE_BYTES=512L*1024*1024
+         private val active=ThreadLocal<Iris27024StageDump?>()
+         private val reserved=AtomicReference<String?>(null)
+@@ -289,7 +331,7 @@ internal class Iris27024StageDump private constructor(
+         fun open(context:Context):Iris27024StageDump?{
+             val app=context.applicationContext as? PhotonCamera ?:return null
+             if(!runCatching{app.settingsManager.getBoolean(SettingsManager.SCOPE_GLOBAL,KEY,false)}.getOrDefault(false))return null
+-            val id="27035-${System.currentTimeMillis()}-${UUID.randomUUID()}"
++            val id="27036-${System.currentTimeMillis()}-${UUID.randomUUID()}"
+             val blocked=synchronized(ownershipLock){
+                 when {
+                     staging.get()!=null||archiveOwner.get()!=null -> "active"
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt
+index 0e618a986aa34e2febd645248cab2a999fc3d878..a0d2d1c6418430ac45dee2a226b2ff81a1474faf 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt
+@@ -176,7 +176,7 @@ class Iris27030DiagnosticArchiveService : Service() {
+         private const val NOTIFICATION_ID=27030
+         private const val ARCHIVE_TIMEOUT_MS=600_000L
+         private const val BUSY_TIMEOUT_MS=120_000L
+-        private val ID=Regex("2703[012345]-[0-9]+-[0-9a-f-]{36}")
++        private val ID=Regex("2703[0123456]-[0-9]+-[0-9a-f-]{36}")
+         internal fun request(context:Context,id:String):Boolean = try{
+             context.startForegroundService(Intent(context,Iris27030DiagnosticArchiveService::class.java).putExtra(EXTRA,id));true
+         }catch(e:Exception){PLog.w(TAG,"Archive service start deferred until camera resume: ${e.message}");false}
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+index cb8cb7eb9a197a68acf6474f569da0e4d07a7eb2..c428927bf2b59febc0fc0814ec63e94de2c146f1 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+@@ -1446,7 +1446,7 @@ class RawDemosaicProcessor {
+             )
+             stageDump27024?.let { dump ->
+                 dump.capture("04_post_auxiliary_resolve",exportedTexture,width,height,GLES30.GL_RGBA_INTEGER,GLES30.GL_UNSIGNED_INT,16)
+-                dump.text("04_post_auxiliary_encoding",if(shortApplied27023) "RGBA16UI half bits, read as uint32 channels, scale=${checkNotNull(gpuLinearRgbSource).auxiliaryRangeScale27023}" else "RGBA16UI normalized /65535, read as uint32 channels, scale=1")
++                dump.text("04_post_auxiliary_encoding",if(shortApplied27023) "RGBA16UI RGB half bits; alpha positive half fallback or packed marker+7-bit SHORT+8-bit residual chroma risk, read as uint32 channels, scale=${checkNotNull(gpuLinearRgbSource).auxiliaryRangeScale27023}" else "RGBA16UI normalized /65535, read as uint32 channels, scale=1")
+             }
+             exportedStackTextureIds += exportedTexture
+             val gpuReturnSubmitMs =
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawLinearUintToFloatPass.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawLinearUintToFloatPass.kt
+index 1a94e53588bdcde7d014cbbe08c7952b31c504fa..fb713825e3aa88d511e6c0fd2b60d7275de3bcd9 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawLinearUintToFloatPass.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawLinearUintToFloatPass.kt
+@@ -107,7 +107,7 @@ internal class RawLinearUintToFloatPass {
+                     any(greaterThanEqual(outputPosition, outputSize))) return;
+                 uvec4 sample16 = imageLoad(uLinearRawInput, position);
+                 vec4 decoded = uHalfBits27023
+-                    ? vec4(unpackHalf2x16(sample16.r | (sample16.g << 16)),unpackHalf2x16(sample16.b | (sample16.a << 16)))
++                    ? vec4(unpackHalf2x16(sample16.r | (sample16.g << 16)),unpackHalf2x16(sample16.b).x,1.0)
+                     : vec4(sample16) / 65535.0;
+                 imageStore(uLinearRawOutput, outputPosition, uHalfBits27023 ? vec4(decoded.rgb,1.0) : decoded);
+             }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawOutputPass.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawOutputPass.kt
+index 686f00673c9321c4e1eed0ae2544e1a51b41f6e7..fe2db85fbf5076fb3106617bb0be3c6e89fec55c 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawOutputPass.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawOutputPass.kt
+@@ -212,7 +212,7 @@ internal class RawOutputPass(
+                     return texelFetch(uNormalClip27035,clamp(q,ivec2(0),textureSize(uNormalClip27035,0)-1),0).r;
+                 }
+                 uint bits=texelFetch(uCaptureClipSource27032,clamp(p,ivec2(0),dim-1),0).a;
+-                return clamp(unpackHalf2x16(bits).x,0.0,1.0);
++                return (bits&32768u)!=0u?float(bits&255u)/255.0:clamp(unpackHalf2x16(bits).x,0.0,1.0);
+             }
+             // Continuous, conservative footprint. At a native pixel its own veto is
+             // retained; adjacent evidence can only protect more legacy white, not admit SHORT.
+@@ -228,7 +228,7 @@ internal class RawOutputPass(
+             float acceptedAt27034(ivec2 p) {
+                 ivec2 dim=textureSize(uCaptureClipSource27032,0);
+                 uint bits=texelFetch(uCaptureClipSource27032,clamp(p,ivec2(0),dim-1),0).a;
+-                return uNormalScene27035!=0?0.0:clamp(-unpackHalf2x16(bits).x,0.0,1.0);
++                return uNormalScene27035==0&&(bits&32768u)!=0u?float((bits>>8)&127u)/127.0:0.0;
+             }
+             float acceptedFootprint27034(vec2 uv) {
+                 vec2 pos=uv*vec2(textureSize(uCaptureClipSource27032,0))-0.5;
+@@ -269,9 +269,25 @@ internal class RawOutputPass(
+                     ivec2 size=textureSize(uCaptureClipSource27032,0);
+                     vec2 pos=vTexCoord*vec2(size);
+                     vec3 raw=uResample!=0?sampleLanczosRgb(pos-0.5):captureRawRgbAt27032(ivec2(pos));
+-                    float fallback27034=clipFallback27032(vTexCoord);
+-                    float evidence27034=fallback27034>0.0?fallback27034:-acceptedFootprint27034(vTexCoord);
+-                    fragColor=vec4(uCaptureMatrix27032*raw,evidence27034);return;
++                    ivec2 nativePixel27036=ivec2(pos);
++                    float fallback27034=uResample!=0?clipFallback27032(vTexCoord):fallbackAt27032(nativePixel27036);
++                    // Independent evidence transport: 6-bit accepted SHORT, 6-bit residual
++                    // clipping risk, and validity of the observed scene signal. No opacity,
++                    // no signed precedence, no inference of unobserved radiance from a mask.
++                    vec3 scene27036=uCaptureMatrix27032*raw;
++                    float observedY27036=dot(scene27036,vec3(.2126,.7152,.0722));
++                    bool valid27036=!any(isnan(raw))&&!any(isinf(raw))&&
++                        !any(isnan(scene27036))&&!any(isinf(scene27036))&&
++                        all(greaterThanEqual(raw,vec3(0.0)))&&
++                        all(lessThanEqual(raw,vec3(1.0)))&&
++                        all(lessThanEqual(abs(scene27036),vec3(65504.0)))&&observedY27036>=0.0;
++                    float accepted27036=uResample!=0?acceptedFootprint27034(vTexCoord):acceptedAt27034(nativePixel27036);
++                    uint acceptedCode27036=uint(clamp(ceil(accepted27036*63.0),0.0,63.0));
++                    uint residualCode27036=uint(clamp(ceil(fallback27034*63.0),0.0,63.0));
++                    // Bit 13 denotes valid observation; bit 12 marks invalid. Bits
++                    // 0..5 residual, 6..11 SHORT. All half words are finite and below 1.
++                    uint word27036=(valid27036?8192u:4096u)|(acceptedCode27036<<6)|residualCode27036;
++                    fragColor=vec4(valid27036?scene27036:vec3(0.0),unpackHalf2x16(word27036).x);return;
+                 }
+                 vec4 source = texture(uTexture, vTexCoord);
+                 vec3 sdr = uApplyHdrGain != 0 ? texture(uSdrBase, vTexCoord).rgb : source.rgb;
+diff --git a/app/version.properties b/app/version.properties
+index 1830d5cca3a043801928fc3dd0c4536b04362624..48a7036379ed1e6a26de05fd07e16cc46a3cf36c 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727035
+-VERSION_BUILD=27035
++VERSION_NAME=0.9727036
++VERSION_BUILD=27036

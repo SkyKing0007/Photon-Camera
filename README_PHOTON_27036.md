@@ -1,0 +1,3 @@
+# Photon 27036 — unified auxiliary scene rendering
+PREPARED FOR ACTIONS only after inherited local gates pass. Not build-proven.
+Upload the contents of STAGE_1_UPLOAD_FIRST, STAGE_2_UPLOAD_SECOND, then STAGE_3_UPLOAD_LAST into the root of experimental-clean-photon-rebuild. Never upload the ZIP or APK to source. Do not upload to dev. Commit message is in 27036_COMMIT_MESSAGE.txt. Existing workflow fetches the successful 27035 artifact, verifies the exact candidate, and performs all mandatory real compiler and assemble checks. Device tests are essential: the exact selected reference RAW was missing from the earlier capture; viewfinder carryover remains unproven.
