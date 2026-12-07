@@ -1,0 +1,343 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+index 550edbc395f1a216af90488fb172dfa08ce0261b..7e9497364dace6ec8fe2d025b1d1bf9445a20f72 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+@@ -593,6 +593,7 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+             sdr?.recycle()
+             preToneSdr27001?.let { if (it !== sdr && !it.isRecycled) it.recycle() }
+             hdr?.recycle()
++            rawGpuGainmapProducer.releaseCaptureScene27038(captureScene27032)
+             captureScene27032?.recycle()
+             neutralLookLuma?.bitmap?.recycle()
+             gainmapContents?.recycle()
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+index ac1d43706921ddf749762ecc37fead007aa74f1d..d7b3b6807a400d79574ff9401c9e1f6e15559e9e 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+@@ -18,6 +18,7 @@ import com.hinnka.mycamera.processor.experimentc.original129.raw.Iris27028SdrPol
+ import com.hinnka.mycamera.processor.experimentc.original129.raw.Iris27024StageDump
+ import com.hinnka.mycamera.processor.experimentc.original129.utils.LargeDirectBuffer
+ import com.hinnka.mycamera.processor.experimentc.original129.utils.PLog
++import kotlinx.coroutines.NonCancellable
+ import kotlinx.coroutines.asCoroutineDispatcher
+ import kotlinx.coroutines.withContext
+ import java.nio.ByteBuffer
+@@ -41,6 +42,23 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+     private var texCoordBuffer: FloatBuffer? = null
+     private var indexBuffer: ShortBuffer? = null
+     private var isInitialized = false
++    // Dispatcher-confined, capture-owned texture lease. A stale identity never matches.
++    private var cachedScene27038: Bitmap? = null
++    private var cachedSceneTexture27038 = 0
++    private fun clearScene27038() {
++        if(cachedSceneTexture27038!=0)GLES30.glDeleteTextures(1,intArrayOf(cachedSceneTexture27038),0)
++        cachedSceneTexture27038=0;cachedScene27038=null
++    }
++    internal suspend fun releaseCaptureScene27038(scene:Bitmap?) = withContext(dispatcher+NonCancellable) {
++        if(scene!=null && cachedScene27038===scene)clearScene27038()
++    }
++    private fun takeScene27038(scene:Bitmap):Int {
++        if(cachedScene27038!==scene || cachedSceneTexture27038==0)return uploadBitmapTexture(scene)
++        val texture=cachedSceneTexture27038
++        cachedSceneTexture27038=0;cachedScene27038=null
++        PLog.i(TAG,"27038 reused capture scene GPU texture")
++        return texture
++    }
+ 
+     /** Photo-only FP16 encoded input; continuous tone, color and gamut before the sole SDR
+      * byte conversion. Retain the original high-precision bitmap for HDR headroom rebasing.
+@@ -54,6 +72,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         require(saturation27005.isFinite() && saturation27005 in 0f..2f)
+         require(naturalStrength27012.isFinite() && naturalStrength27012 in 0f..1f)
+         check(ensureInitialized()) { "27003 tone EGL initialization failed" }
++        clearScene27038()
+         if (photoTone27003Program == 0) {
+             val vs = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER)
+             try { photoTone27003Program = linkProgram(vs, PHOTO_TONE_27003_FRAGMENT_SHADER, "photoTone27003") }
+@@ -200,6 +219,10 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 output = result
+                 result.copyPixelsFromBuffer(rgba)
+                 output = null
++                if(captureTexture27032!=0 && scene27032!=null){
++                    cachedScene27038=scene27032;cachedSceneTexture27038=captureTexture27032
++                    captureTexture27032=0
++                }
+                 PhotoTone27016(result,hdrBalance27016)
+             } finally { LargeDirectBuffer.free(rgba) }
+         } finally {
+@@ -324,7 +347,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 it.colorSpace?.id==ColorSpace.get(ColorSpace.Named.LINEAR_EXTENDED_SRGB).id && !it.isPremultiplied }
+             if(scene27034!=null){
+                 try {
+-                    sceneTexture27034=uploadBitmapTexture(scene27034)
++                    sceneTexture27034=takeScene27038(scene27034)
+                     val probe=createRenderTarget(width,height,float27032=true)
+                     ratioGrid27036=probe
+                     renderRawLumaResidualPass(probe,lutLuminanceGainTexture,sdrTexture,hdrTexture,true,
+@@ -1130,8 +1153,10 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                     vec4 sceneData=texelFetch(uCaptureScene27032,p,0);
+                     vec3 scene=sceneData.rgb;
+                     uint evidence27036=packHalf2x16(vec2(sceneData.a,0.0))&65535u;
+-                    bool observed27036=(evidence27036&61440u)==8192u &&
++                    uint sceneTag27038=evidence27036&61440u;
++                    bool finiteScene27038=(sceneTag27038==8192u||sceneTag27038==12288u) &&
+                         !any(isnan(sceneData))&&!any(isinf(sceneData));
++                    bool observed27036=finiteScene27038&&sceneTag27038==8192u;
+                     float fallback=float(evidence27036&63u)/63.0;
+                     // Keep the identical ordinary SDR finish as the baseline, including
+                     // the existing warm correction. A valid NORMAL scene can supply the
+@@ -1149,7 +1174,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                     float highlight27036=max(smoothstep(.76,.90,code27036),
+                         smoothstep(.76,.82,code27036)*smoothstep(.95,.985,peak27036));
+                     rgb=legacy27036;
+-                    if(observed27036 && highlight27036>0.0) {
++                    if(finiteScene27038 && highlight27036>0.0) {
+                         vec3 rendered27036=captureFinish27032(legacy27036,scene);
+                         // A single observed-scene luminance shoulder. Clipping risk
+                         // retains conservative chroma at the SAME rendered luminance;
+@@ -1289,9 +1314,10 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                             float y=max(dot(base,LINEAR_SRGB_LUMA),0.0);
+                             float ratio=strengthRatio;
+                             uint evidence27036=packHalf2x16(vec2(scene.a,0.0))&65535u;
+-                            bool observed27036=(evidence27036&61440u)==8192u &&
++                            uint sceneTag27038=evidence27036&61440u;
++                            bool finiteScene27038=(sceneTag27038==8192u||sceneTag27038==12288u) &&
+                                 !any(isnan(scene))&&!any(isinf(scene));
+-                            if(observed27036){
++                            if(finiteScene27038){
+                                 // Exactly the same observed scene as SDR, but an independent
+                                 // HDR target from physical exposure. A censored observation
+                                 // is not a recovered highlight. Never augment it with a second
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+index e628c7afc3ce45b1a19c6c630d1f2debec0578d1..6eacdb2a6f680d1c3f30566b9e9a32bbdd33380f 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+@@ -2422,7 +2422,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 width.toLong()*height<=13_000_000L) {
+                 val start=textures.size
+                 try {
+-                    val clip=createTexture(extractedWidth,extractedHeight,GLES30.GL_R8,GLES30.GL_NEAREST)
++                    val clip=createTexture(extractedWidth,extractedHeight,GLES30.GL_RG8,GLES30.GL_NEAREST)
+                     val program=linkProgram(Iris27020SabreAuxiliaryShaders.normalClip27035,"27035 normal clip")
+                     GLES30.glUseProgram(program)
+                     bindTexture(program,"uReference",0,referenceExtracted)
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt
+index 6180be48f9567d0f4829dea6a71268dcde3919cc..643745cab47684fdd0b70d59d9ce4f7f3de13e49 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt
+@@ -235,7 +235,9 @@ internal object Iris27020SabreAuxiliaryShaders {
+                 vec4 v=(q-uBlack)/max(vec4(uWhite)-uBlack,vec4(1.0));
+                 peak=max(peak,max(max(v.r,v.g),max(v.b,v.a)));
+             }
+-            oClip=vec4(smoothstep(0.94,0.98,peak),0.0,0.0,1.0);
++            vec4 center=(texelFetch(uReference,p,0)-uBlack)/max(vec4(uWhite)-uBlack,vec4(1.0));
++            float allPhase=min(min(center.r,center.g),min(center.b,center.a));
++            oClip=vec4(smoothstep(0.94,0.98,peak),smoothstep(0.96,0.995,allPhase),0.0,1.0);
+         }
+     """.trimIndent()
+ 
+@@ -1089,7 +1091,13 @@ internal object Iris27020SabreAuxiliaryShaders {
+                     if(x.a==2.0||x.r<0.85||!safeFlow(v)||!reciprocal(qUv,v)||length((v.xy-f.xy)*vec2(uRawSize))>1.5)bad+=1.0;else if(x.b>=0.002)good+=1.0;
+                 }
+                 if(bad>0.0){oWeight=vec4(0);return;}
+-                if(good>=3.0){
++                // A strong, directly measured partially censored centre is itself
++                // a local witness. The five-quad phase comparison, centre lower bound,
++                // reciprocal alignment and all observed-neighbour vetoes have passed.
++                // Do not require three additional textured neighbours at a valid small
++                // highlight edge; fully censored centres still need connected support.
++                bool directClipped27038=e.a==3.0&&e.r>=0.95&&e.b>=0.002;
++                if(good>=3.0||directClipped27038){
+                     oWeight.r=smoothstep(0.85,0.95,e.r);
+                     if(e.b>=0.002 && oWeight.r>0.0)oWeight.g=2.0;
+                     oWeight.ba=f.xy*vec2(uRawSize);
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
+index 373475f9b0e0eec4b0938d77bac2a0f2ad02cd96..4ee8d45ae8cbec091666553a4319cf008e89ff12 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
+@@ -29,7 +29,9 @@ import kotlin.coroutines.CoroutineContext
+  * No diagnostic failure changes the photograph. One reservation bounds scratch and worker load. */
+ internal class Iris27024StageDump private constructor(
+     private val context: Context, private val dir: File, private val path: String,
++    private val fullReplay27038:Boolean,
+ ) {
++    private val maxReplayBytes27038=if(fullReplay27038)768L*1024*1024 else 128L*1024*1024
+     private val manifest=ArrayList<String>()
+     private var bytes=0L
+     private var replayRawBytes27036=0L
+@@ -76,7 +78,7 @@ internal class Iris27024StageDump private constructor(
+         return JSONObject().put("key",name).put("x",0).put("y",0).put("w",w).put("h",h)
+     }
+     private fun beginReplayGraph27037(label:String,aliases:Map<Int,String>):ReplayGraph27037? {
+-        if(graph27037!=null)return null
++        if(!fullReplay27038||graph27037!=null)return null
+         // A graph is diagnostic-only and has the same capture-local lifetime.
+         return ReplayGraph27037(this,"graph27037_${++graphSerial27037}_$label",aliases).also{graph27037=it}
+     }
+@@ -159,7 +161,7 @@ internal class Iris27024StageDump private constructor(
+             require(bounds.left>=0&&bounds.top>=0&&bounds.width()>=2&&bounds.height()>=2)
+             text("selected_reference27036","frame=${ref.frameNumber} timestamp=${ref.sensorTimestampNs} sourceBounds=${bounds.left},${bounds.top},${bounds.width()},${bounds.height()} exportedFrames=${selected.size} inputFrames=${frames.size} short=${short?.frameNumber} long=${long?.frameNumber}; smallest SHORT and largest LONG exposureProduct; delivered not necessarily accepted")
+             val total=selected.sumOf{it.image.width.toLong()*it.image.height*2}
+-            val full=total<=MAX_REPLAY_RAW_BYTES27036-FINAL_REPLAY_RESERVE27037-replayRawBytes27036&&dir.usableSpace>=total+MAX_BYTES+RESERVE_BYTES
++            val full=total<=maxReplayBytes27038-FINAL_REPLAY_RESERVE27037-replayRawBytes27036&&dir.usableSpace>=total+MAX_BYTES+RESERVE_BYTES
+             var complete=full
+             for((i,f) in selected.withIndex()){
+                 val image=f.image;val p=image.planes.single();val b=p.buffer.duplicate().order(ByteOrder.nativeOrder());val start=b.position()
+@@ -182,7 +184,7 @@ internal class Iris27024StageDump private constructor(
+                     if(replayRawBytes27036-before!=w.toLong()*h*2)complete=false
+                 }
+             }
+-            text("selected_raw_replay_status27036","fullRawGroupComplete=${complete&&short!=null&&long!=null} allAvailableExported=$complete frames=${selected.size} missingShort=${short==null} missingLong=${long==null} totalBytes=$total capBytes=${MAX_REPLAY_RAW_BYTES27036-FINAL_REPLAY_RESERVE27037}; not the complete temporal burst")
++            text("selected_raw_replay_status27036","fullRawGroupComplete=${complete&&short!=null&&long!=null} allAvailableExported=$complete frames=${selected.size} missingShort=${short==null} missingLong=${long==null} totalBytes=$total capBytes=${maxReplayBytes27038-FINAL_REPLAY_RESERVE27037}; not the complete temporal burst")
+         }catch(e:Exception){manifest.add("SKIPPED\tselected_raw27036\t${e.message}")}
+         catch(e:OutOfMemoryError){manifest.add("SKIPPED\tselected_raw27036\tmemory limit")}
+     }
+@@ -191,7 +193,7 @@ internal class Iris27024StageDump private constructor(
+         val filename="%04d_%s.bin".format(java.util.Locale.ROOT,++sequence,name.replace(Regex("[^A-Za-z0-9_.-]"),"_"))
+         val file=File(dir,filename)
+         try {
+-            check(size>=0 && (if(finalReplay27037)finalReplayBytes27037+size<=FINAL_REPLAY_RESERVE27037 else if(replayRaw27036)replayRawBytes27036+size<=MAX_REPLAY_RAW_BYTES27036-FINAL_REPLAY_RESERVE27037 else bytes+size<=MAX_BYTES-(if(layout=="UTF-8"||name=="capture_log")0L else 1024L*1024)) && dir.usableSpace>=size+RESERVE_BYTES) { "scratch limit" }
++            check(size>=0 && (if(finalReplay27037)finalReplayBytes27037+size<=FINAL_REPLAY_RESERVE27037 else if(replayRaw27036)replayRawBytes27036+size<=maxReplayBytes27038-FINAL_REPLAY_RESERVE27037 else bytes+size<=MAX_BYTES-(if(layout=="UTF-8"||name=="capture_log")0L else 1024L*1024)) && dir.usableSpace>=size+RESERVE_BYTES) { "scratch limit" }
+             file.outputStream().buffered(256*1024).use(writer)
+             check(file.length()==size) { "incomplete stage" }
+             if(finalReplay27037)finalReplayBytes27037+=size else if(replayRaw27036)replayRawBytes27036+=size else bytes+=size;manifest.add("$filename	$size	$layout")
+@@ -278,6 +280,11 @@ internal class Iris27024StageDump private constructor(
+     // implementations that reject native half readback use lossless float32 expansion.
+     fun replayRaster27037(name:String,texture:Int,width:Int,height:Int,format:Int=GLES30.GL_RGBA,type:Int=GLES30.GL_HALF_FLOAT,bpp:Int=8){
+         if(texture==0||width<=0||height<=0){manifest.add("SKIPPED\t$name\tmissing texture");return}
++        if(!fullReplay27038){
++            replayCombinePatch27037(name,texture,width,height,width,height,1,format,type,bpp)
++            manifest.add("SKIPPED\t$name\tcompact mode: matching lossless ROIs instead of full raster")
++            return
++        }
+         val before=replayRawBytes27036
+         captureRegion(name,texture,width,height,0,0,width,height,format,type,bpp,0,0,width,height,width,height,true)
+         if(before==replayRawBytes27036 && type==GLES30.GL_HALF_FLOAT){
+@@ -300,6 +307,8 @@ internal class Iris27024StageDump private constructor(
+             captureRegion(key,texture,w,h,x,y,size,size,format,type,bpp,0,0,fullW,fullH,fullW,fullH,true)
+             if(before==replayRawBytes27036 && type==GLES30.GL_HALF_FLOAT)
+                 captureRegion("${key}_float32",texture,w,h,x,y,size,size,GLES30.GL_RGBA,GLES30.GL_FLOAT,16,0,0,fullW,fullH,fullW,fullH,true)
++            else if(before==replayRawBytes27036 && type==GLES30.GL_UNSIGNED_SHORT && format==GLES30.GL_RGBA_INTEGER)
++                captureRegion("${key}_uint32",texture,w,h,x,y,size,size,GLES30.GL_RGBA_INTEGER,GLES30.GL_UNSIGNED_INT,16,0,0,fullW,fullH,fullW,fullH,true)
+             else if(before==replayRawBytes27036 && type==GLES30.GL_UNSIGNED_BYTE && format!=GLES30.GL_RGBA)
+                 captureRegion("${key}_rgba8",texture,w,h,x,y,size,size,GLES30.GL_RGBA,GLES30.GL_UNSIGNED_BYTE,4,0,0,fullW,fullH,fullW,fullH,true)
+         }
+@@ -369,7 +378,7 @@ internal class Iris27024StageDump private constructor(
+         if(handedOff)return
+         try{
+             buffer("capture_log",ByteBuffer.wrap(DngCaptureDiagnostics.makerNote(extraFacts = emptyMap())),"Photon capture log")
+-            File(dir,"manifest.txt").writeText("schema=27037-wip-v1\nthree original RAW16 witnesses (when delivered), full native GPU replay rasters subject to scratch cap, stage ROIs, PGTM knots and metadata; missing stages explicitly marked; not complete temporal burst\nentries: filename,bytes,layout\n"+manifest.joinToString("\n"))
++            File(dir,"manifest.txt").writeText("schema=27037-wip-v1\nmode=${if(fullReplay27038) "full" else "compact"}\nthree original RAW16 witnesses when delivered; compact: matched native lossless ROIs, full: native GPU rasters/graphs subject to scratch cap; PGTM and metadata; not complete temporal burst; missing stages explicitly marked\nentries: filename,bytes,layout\n"+manifest.joinToString("\n"))
+             // Commit the private staging directory only after actual JPEG publication.
+             // The service can recover this marker after a process restart.
+             val marker=File(dir,".ready.tmp")
+@@ -388,8 +397,8 @@ internal class Iris27024StageDump private constructor(
+     fun discardUnlessQueued(){if(!handedOff){try{dir.deleteRecursively()}finally{finishStaging(dir.name);release(dir.name)}}}
+     companion object{
+         const val KEY="pref_iris_27024_intermediate_dump"
++        private const val FULL_KEY27038="pref_iris_27038_full_replay"
+         private const val MAX_BYTES=44L*1024*1024
+-        private const val MAX_REPLAY_RAW_BYTES27036=768L*1024*1024
+         private const val FINAL_REPLAY_RESERVE27037=24L*1024*1024
+         internal const val RESERVE_BYTES=512L*1024*1024
+         private val active=ThreadLocal<Iris27024StageDump?>()
+@@ -478,7 +487,7 @@ internal class Iris27024StageDump private constructor(
+                 PLog.i("Iris27028Dump","27037 diagnostic replay disabled by capture setting")
+                 return null
+             }
+-            val id="27037-${System.currentTimeMillis()}-${UUID.randomUUID()}"
++            val id="27038-${System.currentTimeMillis()}-${UUID.randomUUID()}"
+             val blocked=synchronized(ownershipLock){
+                 when {
+                     staging.get()!=null||archiveOwner.get()!=null -> "active"
+@@ -505,7 +514,8 @@ internal class Iris27024StageDump private constructor(
+                 // Establish foreground-service ownership while the camera is visible.
+                 // The service cannot compress until the JPEG-ready marker exists.
+                 Iris27030DiagnosticArchiveService.request(context,id)
+-                Iris27024StageDump(context.applicationContext,dir,"diagnostics/$id.zip")
++                Iris27024StageDump(context.applicationContext,dir,"diagnostics/$id.zip",
++                    runCatching{app.settingsManager.getBoolean(SettingsManager.SCOPE_GLOBAL,FULL_KEY27038,false)}.getOrDefault(false))
+             }catch(e:Exception){finishStaging(id);release(id);PLog.w("Iris27028Dump","Storage unavailable: ${e.message}");null}
+             catch(e:OutOfMemoryError){finishStaging(id);release(id);PLog.w("Iris27028Dump","Storage unavailable: memory limit");null}
+         }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt
+index fc8bc58458281de13876051ed0ff0dcde3c187ae..ac650ac1dd78eb007b9f911bde15a1d4fa84d477 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt
+@@ -176,7 +176,7 @@ class Iris27030DiagnosticArchiveService : Service() {
+         private const val NOTIFICATION_ID=27030
+         private const val ARCHIVE_TIMEOUT_MS=600_000L
+         private const val BUSY_TIMEOUT_MS=120_000L
+-        private val ID=Regex("2703[01234567]-[0-9]+-[0-9a-f-]{36}")
++        private val ID=Regex("2703[012345678]-[0-9]+-[0-9a-f-]{36}")
+         internal fun request(context:Context,id:String):Boolean = try{
+             context.startForegroundService(Intent(context,Iris27030DiagnosticArchiveService::class.java).putExtra(EXTRA,id));true
+         }catch(e:Exception){PLog.w(TAG,"Archive service start deferred until camera resume: ${e.message}");false}
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawOutputPass.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawOutputPass.kt
+index fe2db85fbf5076fb3106617bb0be3c6e89fec55c..65d41b1a9019b4112fed7d1f93f4997f7d8ea717 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawOutputPass.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawOutputPass.kt
+@@ -225,6 +225,22 @@ internal class RawOutputPass(
+                 return value;
+             }
+ 
++            float censoredAt27038(ivec2 p) {
++                if(uNormalScene27035==0)return fallbackAt27032(p);
++                ivec2 sz=textureSize(uCaptureClipSource27032,0);
++                ivec2 q=clamp(p,ivec2(0),sz-1)/2;
++                return texelFetch(uNormalClip27035,clamp(q,ivec2(0),textureSize(uNormalClip27035,0)-1),0).g;
++            }
++            float censoredFootprint27038(vec2 uv) {
++                vec2 pos=uv*vec2(textureSize(uCaptureClipSource27032,0))-0.5;
++                ivec2 p=ivec2(floor(pos));vec2 t=fract(pos);
++                float c=0.0;
++                for(int j=0;j<2;j++)for(int i=0;i<2;i++){
++                    float weight=(i==0?1.0-t.x:t.x)*(j==0?1.0-t.y:t.y);
++                    if(weight>0.00001)c=max(c,censoredAt27038(p+ivec2(i,j)));
++                }
++                return c;
++            }
+             float acceptedAt27034(ivec2 p) {
+                 ivec2 dim=textureSize(uCaptureClipSource27032,0);
+                 uint bits=texelFetch(uCaptureClipSource27032,clamp(p,ivec2(0),dim-1),0).a;
+@@ -284,9 +300,12 @@ internal class RawOutputPass(
+                     float accepted27036=uResample!=0?acceptedFootprint27034(vTexCoord):acceptedAt27034(nativePixel27036);
+                     uint acceptedCode27036=uint(clamp(ceil(accepted27036*63.0),0.0,63.0));
+                     uint residualCode27036=uint(clamp(ceil(fallback27034*63.0),0.0,63.0));
+-                    // Bit 13 denotes valid observation; bit 12 marks invalid. Bits
+-                    // 0..5 residual, 6..11 SHORT. All half words are finite and below 1.
+-                    uint word27036=(valid27036?8192u:4096u)|(acceptedCode27036<<6)|residualCode27036;
++                    // 0x2000 measured; 0x3000 finite censored lower bound; 0x1000 invalid.
++                    // Preserve lower-bound RGB so neither SDR nor HDR jumps to a competing
++                    // rendering branch at a confidence boundary. Never fit contrast to it.
++                    float censor27038=uResample!=0?censoredFootprint27038(vTexCoord):censoredAt27038(nativePixel27036);
++                    bool lowerBound27038=censor27038>=0.95&&accepted27036<0.5;
++                    uint word27036=(valid27036?(lowerBound27038?12288u:8192u):4096u)|(acceptedCode27036<<6)|residualCode27036;
+                     fragColor=vec4(valid27036?scene27036:vec3(0.0),unpackHalf2x16(word27036).x);return;
+                 }
+                 vec4 source = texture(uTexture, vTexCoord);
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+index bf2ff3bf32b188b829fab82692f2c5d0396faeb4..9df142bd37066464b68d199fc65776448d8cd77d 100644
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -75,7 +75,8 @@
+     </PreferenceCategory>
+     <PreferenceCategory ns0:layout="@layout/preference_category_layout" ns0:key="@string/pref_category_about_key" ns0:title="@string/about">
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference ns0:key="@string/pref_enable_logging_key" ns0:defaultValue="false" ns0:layout="@layout/preference_with_margin" ns0:title="@string/enable_logging" ns0:summary="@string/enable_logging_summary" ns0:icon="@drawable/ic_logging_document" />
+-        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference ns0:key="pref_iris_27024_intermediate_dump" ns0:defaultValue="false" ns0:layout="@layout/preference_with_margin" ns0:title="Experiment C Processing Dumps" ns0:summary="Save lossless end-to-end capture diagnostics in one compressed archive. Super Res OFF Photo only; large files and slower capture. Default OFF." ns0:icon="@drawable/ic_developer" />
++        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference ns0:key="pref_iris_27024_intermediate_dump" ns0:defaultValue="false" ns0:layout="@layout/preference_with_margin" ns0:title="Experiment C Processing Dumps" ns0:summary="Compact RAW witnesses, lossless matching processing regions and metadata. Super Res OFF Photo only. Default OFF." ns0:icon="@drawable/ic_developer" />
++        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference ns0:key="pref_iris_27038_full_replay" ns0:defaultValue="false" ns0:layout="@layout/preference_with_margin" ns0:title="Experiment C Full Replay Dumps" ns0:summary="When Processing Dumps is ON, additionally export full GPU rasters and replay graphs. Very large files; default OFF." ns0:icon="@drawable/ic_developer" />
+         <PreferenceScreen ns0:layout="@layout/preference_with_margin" ns0:title="@string/about" ns0:key="@string/pref_about_key" ns0:icon="@drawable/ic_baseline_info_24">
+             <!-- IRIS_26523_ABOUT_MINIMAL_IRIS -->
+             <Preference ns0:layout="@layout/preference_about" ns0:title="@string/app_name" ns0:key="@string/pref_photoncamera" ns0:enabled="false" ns0:icon="@mipmap/ic_launcher" />
+diff --git a/app/version.properties b/app/version.properties
+index f137c0c2df892db471d09efc3097837e003781cd..4cadd135edf3377e7f6d937aa6b092eb121245b2 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727037
+-VERSION_BUILD=27037
++VERSION_NAME=0.9727038
++VERSION_BUILD=27038
