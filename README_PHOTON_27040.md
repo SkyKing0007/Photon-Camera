@@ -1,0 +1,2 @@
+# Photon 27040 — unified FULL HDR controlled device trial
+Use the same three-stage vscode.dev upload: stage 1 first, stage 2 workflow second, stage 3 trigger last. Only experimental-clean-photon-rebuild. Existing physical compilation and artifact publication gates remain mandatory. Test HDR highlights, shadows, ordinary photos and device memory with Processing Dumps as needed. Exact ArkCam parity and device IQ not established.
