@@ -1,0 +1,1 @@
+Upload the three stage contents to the existing experimental-clean-photon-rebuild root, preserving paths. One commit per build. Do not upload APKs. See commit message and verification log. This is not an Actions-proven 27046 build; device approval applies to test JPEG/R gain maps only.
