@@ -1,2 +1,2 @@
-27042 — SDR/UHDR highlight gradation.
-Upload STAGE_1 first and commit. Upload STAGE_2 workflow and commit. Upload STAGE_3 trigger LAST and commit. Do not upload APKs or change dev. Exact successful 27041 Actions authority. PREPARED FOR ACTIONS ONLY; device proof pending.
+27042 V2 — packaging repair only. Runtime source, builder, workflow and compiler checks identical to V1.
+Upload STAGE_1 root files AND the handoff_payload_27042 FOLDER ITSELF to the repository root. Never upload nested files as a flat selection. Confirm handoff_payload_27042/app/version.properties and all five nested source files exist. Commit stage 1; stage 2 workflow is unchanged (skip commit if identical); stage 3 changed trigger LAST. Follow the external START_HERE instructions to restore the accidental root changes. PREPARED FOR ACTIONS ONLY. Do not modify dev or upload APKs.
