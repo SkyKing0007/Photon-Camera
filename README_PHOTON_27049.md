@@ -1,0 +1,1 @@
+27049 approved V2 gain-map curve. Upload STAGE_1_UPLOAD_FIRST to repo root, STAGE_2_UPLOAD_SECOND workflow to .github/workflows, then STAGE_3_UPLOAD_LAST trigger to repo root. Exact 27048 build procedure and mandatory real compilers preserved. No APK until successful Actions.

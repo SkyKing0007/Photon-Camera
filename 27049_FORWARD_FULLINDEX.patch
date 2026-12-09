@@ -1,0 +1,145 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+index 2152ebe40700cc697e15ed1a751688c374425660..73aa54c20aee56b7a787eee3112a94a41649ab93 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/hdr/GpuReferenceGainmapProducer.kt
+@@ -359,6 +359,32 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 try {
+                     hdrShoulder27042=cachedHdrShoulder27042?.takeIf { cachedScene27038===scene27034 }
+                     sceneTexture27034=takeScene27038(scene27034)
++                    // 27049: use the existing capture-global observed peak, or a small
++                    // observed-only gain calibration probe when no censored-white plan exists.
++                    // Never use a per-pixel exposure or censor threshold to select gain.
++                    if(hdrShoulder27042==null) {
++                        val calibration=createRenderTarget(256,256,float27032=true)
++                        try {
++                            renderRawLumaResidualPass(calibration,lutLuminanceGainTexture,sdrTexture,hdrTexture,true,
++                                config.minGainRatio,config.maxGainRatio,strength,sceneTexture27034,true,
++                                checkNotNull(sceneExposure27035),null,probe27049=true)
++                            val bytes=ByteBuffer.allocateDirect(256*256*16).order(ByteOrder.nativeOrder())
++                            GLES30.glReadPixels(0,0,256,256,GLES30.GL_RGBA,GLES30.GL_FLOAT,bytes)
++                            checkGlError("27049 observed HDR calibration")
++                            bytes.position(0)
++                            val values=bytes.asFloatBuffer()
++                            val observed=ArrayList<Float>()
++                            for(i in 0 until 256*256) {
++                                val x=values.get(i*4)
++                                if(x.isFinite() && x>0f)observed.add(x)
++                            }
++                            observed.sort()
++                            // Same physical scene units as the inherited shoulder; use
++                            // the upper observed percentile, not an isolated maximum.
++                            val peak=if(observed.size>=64) observed[(.999f*observed.lastIndex).toInt()] else 0f
++                            hdrShoulder27042=floatArrayOf(0f,0f,peak,1f)
++                        } finally { calibration.release() }
++                    }
+                     val probe=createRenderTarget(width,height,float27032=true)
+                     ratioGrid27036=probe
+                     renderRawLumaResidualPass(probe,lutLuminanceGainTexture,sdrTexture,hdrTexture,true,
+@@ -508,6 +534,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         measure27034: Boolean = false,
+         sceneExposure27035: Float = 1f,
+         hdrShoulder27042: FloatArray? = null,
++        probe27049: Boolean = false,
+     ) {
+         GLES30.glUseProgram(rawLumaResidualProgram)
+         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebufferId)
+@@ -527,7 +554,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+         GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uScene27034"),3)
+         GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uAdaptive27034"),if(sceneTexture27034!=0)1 else 0)
+         GLES30.glUniform2f(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMapSize27034"),target.width.toFloat(),target.height.toFloat())
+-        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMeasure27034"),if(measure27034)1 else 0)
++        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMeasure27034"),if(probe27049)4 else if(measure27034)1 else 0)
+         GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uRatioGrid27036"),2)
+         GLES30.glUniform1f(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uSceneExposure27035"),sceneExposure27035)
+         GLES30.glUniform4fv(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uHdrShoulder27042"),1,hdrShoulder27042 ?: FloatArray(4),0)
+@@ -1271,6 +1298,15 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+             }
+ 
+             void main() {
++                if(uMeasure27034==4){
++                    ivec2 size=textureSize(uScene27034,0);
++                    ivec2 at=clamp(ivec2(vTexCoord*vec2(size)),ivec2(0),size-1);
++                    vec4 scene=texelFetch(uScene27034,at,0);
++                    uint tag=packHalf2x16(vec2(scene.a,0.0))&61440u;
++                    float x=tag==8192u&&!any(isnan(scene))&&!any(isinf(scene))
++                        ?max(dot(scene.rgb,vec3(0.2126,0.7152,0.0722)),0.0):0.0;
++                    fragColor=vec4(x,0.0,0.0,1.0);return;
++                }
+                 if(uMeasure27034==2){
+                     ivec2 origin=ivec2(gl_FragCoord.xy)*4;
+                     ivec2 size=textureSize(uRatioGrid27036,0);
+@@ -1318,12 +1354,18 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                 // synthesize HDR from the encoded SDR or a legacy reference.
+                 if(uRetune27001!=0)strengthRatio=1.0;
+                 if(uAdaptive27034!=0){
+-                    // Independent scene-linear HDR radiance, using the exact HDRNet
+-                    // long-exposure solution already selected by the capture. The
+-                    // SDR curve never participates in constructing the HDR target.
+-                    // Average LOG gain over the physical map footprint, not one
+-                    // center texel and not an all-pixel SHORT-confidence minimum.
+-                    ivec2 dims=textureSize(uScene27034,0);
++                    // 27049: one monotonic display curve over the exact final SDR
++                    // luminance. The amplitude is calibrated ONCE from observed scene
++                    // radiance, not by pixelwise validity or exposure selection.
++                    // This preserves SDR ordering and chromaticity; zero gain at black,
++                    // smooth brightness pop, and the inherited physical 4x envelope.
++                    float peak27049=uHdrShoulder27042.z*uSceneExposure27035;
++                    float excess27049=(uHdrShoulder27042.w>0.5 && !isnan(peak27049) && !isinf(peak27049))
++                        ?max(peak27049-1.0,0.0):0.0;
++                    // Limit the HDR shoulder slope: retain shadow behavior, avoid
++                    // magnifying small encoded SDR steps in smooth bright surfaces.
++                    float peakEv27049=log2(1.0+1.5*(excess27049/(3.0+excess27049)));
++                    ivec2 dims=textureSize(uSdrTexture,0);
+                     ivec2 first=clamp(ivec2(floor((vTexCoord-0.5/uMapSize27034)*vec2(dims)+0.0001)),ivec2(0),dims-1);
+                     ivec2 last=clamp(ivec2(ceil((vTexCoord+0.5/uMapSize27034)*vec2(dims)-0.0001))-1,ivec2(0),dims-1);
+                     float sumEv=0.0,count=0.0;
+@@ -1331,34 +1373,13 @@ class GpuReferenceGainmapProducer : GainmapProducer {
+                         for(int j=0;j<8;j++)for(int i=0;i<8;i++){
+                             ivec2 at=first+ivec2(i,j);
+                             if(any(greaterThan(at,last)))continue;
+-                            vec4 scene=texelFetch(uScene27034,at,0);
+                             vec3 base=srgbToLinear(texelFetch(uSdrTexture,at,0).rgb);
+-                            float y=max(dot(base,LINEAR_SRGB_LUMA),0.0);
+-                            float ratio=strengthRatio;
+-                            uint evidence27036=packHalf2x16(vec2(scene.a,0.0))&65535u;
+-                            uint sceneTag27038=evidence27036&61440u;
+-                            bool finiteScene27038=(sceneTag27038==8192u||sceneTag27038==12288u) &&
+-                                !any(isnan(scene))&&!any(isinf(scene));
+-                            if(finiteScene27038){
+-                                // Exactly the same observed scene as SDR, but an independent
+-                                // HDR target from physical exposure. A censored observation
+-                                // is not a recovered highlight. Never augment it with a second
+-                                // competing legacy HDR target just because confidence changed.
+-                                float sceneY=max(dot(scene.rgb,LINEAR_SRGB_LUMA),0.0)*uSceneExposure27035;
+-                                // One scene-global continuous HDR white shoulder, never an
+-                                // abrupt censor-mask boost. Preserve physical radiance below knee.
+-                                // Preserve the approved 4x envelope. The target depends on
+-                                // scene exposure alone; SDR is only the ratio denominator.
+-                                float excess27047=max(sceneY-1.0,0.0);
+-                                float target27047=1.0+3.0*excess27047/(3.0+excess27047);
+-                                float physical27047=clamp((target27047+uOffset)/(y+uOffset),1.0,4.0);
+-                                float gain27047=1.0+smoothstep(0.0,0.50,excess27047)*(physical27047-1.0);
+-                                ratio=exp2(log2(gain27047)*min(normalizedStrength,1.0));
+-                            }
+-                            sumEv+=log2(clamp(ratio,1.0,128.0));count+=1.0;
++                            float y=clamp(dot(base,LINEAR_SRGB_LUMA),0.0,1.0);
++                            sumEv+=peakEv27049*(3.0*y*y*y/(1.0+2.0*y*y))*min(normalizedStrength,1.0);
++                            count+=1.0;
+                         }
+-                        if(count>0.0)strengthRatio=exp2(sumEv/count);
+                     }
++                    strengthRatio=exp2(count>0.0?sumEv/count:0.0);
+                 }
+                 if(isnan(strengthRatio)||isinf(strengthRatio))strengthRatio=1.0;
+                 if(uMeasure27034!=0){fragColor=vec4(vec3(strengthRatio),1.0);return;}
+diff --git a/app/version.properties b/app/version.properties
+index c0b418cd9408e4cf76a6371278e5a8afc6def65f..de0dd232174a5e0e2161fd5b19e63ae67e2ee069 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727048
+-VERSION_BUILD=27048
++VERSION_NAME=0.9727049
++VERSION_BUILD=27049
