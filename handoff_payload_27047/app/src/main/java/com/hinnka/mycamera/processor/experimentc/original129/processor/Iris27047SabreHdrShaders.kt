@@ -150,6 +150,7 @@ internal object Iris27047SabreHdrShaders {
             if(admitted==0)return;
             ivec2 size=textureSize(donorRaw,0);vec2 at=vec2(ivec2(gl_FragCoord.xy));
             bool inside=true,censored=false;
+            vec4 rawValues=black;
             for(int p=0;p<4;p++){
                 vec2 phase=vec2(float(p%2),float(p/2))*.5-.25;
                 vec3 coord=vec3(at+phase,1.);float den=dot(h2,coord);
@@ -168,9 +169,10 @@ internal object Iris27047SabreHdrShaders {
                     total+=w*v;
                     censored=censored||v>=threshold;
                 }
-                registeredRaw[p]=total;
+                rawValues[p]=total;
             }
             if(!inside){registeredRaw=black;return;}
+            registeredRaw=rawValues;
             vec4 n=max((registeredRaw-black)/max(vec4(white)-black,vec4(1.)),vec4(0.));
             registration=vec4(1.,censored?1.:0.,max(max(n.r,n.g),max(n.b,n.a)),0.);
         }
