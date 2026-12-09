@@ -1,0 +1,1 @@
+Upload the three stage contents to the existing experimental-clean-photon-rebuild root, preserving paths. One commit per build. Do not upload APKs. Use the enclosed commit message. Prepared for Actions, not build-proven; user approval applies to the selected-witness host replay SDR and JPEG/R previews. See local verification log.
