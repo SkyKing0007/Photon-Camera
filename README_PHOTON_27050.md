@@ -1,0 +1,1 @@
+27050 failure-only focus recovery. Upload STAGE_1_UPLOAD_FIRST to repo root, STAGE_2_UPLOAD_SECOND workflow to .github/workflows, then STAGE_3_UPLOAD_LAST trigger to repo root. Exact 27049 build procedure and mandatory real compilers preserved. No APK until successful Actions.
