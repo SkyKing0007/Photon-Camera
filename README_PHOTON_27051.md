@@ -1,0 +1,1 @@
+27051 local Sabre variance-aware denoising. Upload STAGE_1_UPLOAD_FIRST to repo root, STAGE_2_UPLOAD_SECOND workflow to .github/workflows, then STAGE_3_UPLOAD_LAST trigger to repo root. Exact 27050 build procedure and mandatory real compilers preserved. No APK until successful Actions. Local map currently limited to supported <=13MP C OFF Photo GPU path.

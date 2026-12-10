@@ -1,0 +1,356 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+index 23df6e42657be2bfa3b48d238d63c621e7d4b2c6..07bfde03a6a1362a1d1971e71f7ee101b41a22d3 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+@@ -2260,6 +2260,12 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+             val identityWeight = createIdentityWeightTexture()
+             val accumulatedWeightScale = maxSabreAccumulatedWeight(frames.size)
+             val normalSupport27024=createNoiseSupport27024(Iris27020SabreAuxiliaryShaders.normalSupport27024)
++            val localNoise27051 = if (normalSupport27024 != null && exportGpuLinearRgbSource &&
++                gpuLinearRgbStorage == GpuLinearRgbStorage.RGBA16F && width.toLong()*height <= 13_000_000L) {
++                createLocalNoise27051(kernelTuning.referenceSignal,
++                    optional.any { it.role == RawBurstFrameRole.HIGHLIGHT_SHORT },
++                    optional.any { it.role == RawBurstFrameRole.SHADOW_LONG })
++            } else null
+             // Keep the 27024 propagated chroma floor even after a valid temporal correction.
+             // noiseFrame27024 takes a coefficient-wise maximum, not a second multiplication.
+             val empiricalReference27024=referenceNoiseFloor27024(referenceExtracted,zeroFlow,referenceCalibration.blackLevels,
+@@ -2278,6 +2284,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 extractedHeight = extractedHeight,
+                 useFrameWeight = false,
+                 support27024 = normalSupport27024, supportModel27024 = referenceNoiseFrame27024,
++                localNoise27051 = localNoise27051,
+             )
+             GlesGpuScheduler.yieldToUiRenderer()
+ 
+@@ -2389,6 +2396,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                     extractedHeight = extractedHeight,
+                     useFrameWeight = true,
+                     support27024 = normalSupport27024, supportModel27024 = noiseFrame27024,
++                    localNoise27051 = localNoise27051,
+                 )
+                 PLog.i(
+                     SABRE_TAG,
+@@ -2665,7 +2673,8 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                         }
+                         renderSabreMerge(currentExtracted,flow,currentCovariance,mergeWeight27040,calibration,group[0],group[1],
+                             extractedWidth,extractedHeight,true,auxiliaryGather27047,if(isShort) 1 else 2,refActual,sharpnessRamp,
+-                            if(isShort)shortSupport27047 else gainSupport27024,noiseFrame27024(calibration,null,ratio))
++                            if(isShort)shortSupport27047 else gainSupport27024,noiseFrame27024(calibration,null,ratio),
++                            localNoise27051=localNoise27051)
+                         if(isShort){
+                             renderSabreMerge(currentExtracted,flow,currentCovariance,mergeWeight27040,calibration,group[0],group[1],
+                                 extractedWidth,extractedHeight,true,censorGather27047,1,refActual,0f,censorTarget27047=shortCensored27047)
+@@ -2778,6 +2787,14 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 mergedNoiseModel=resolveNoiseSupport27024(normalSupport27024,null,0,referenceExtracted,
+                     referenceCalibration.blackLevels,frames.size,0,noiseSeed27024)?.model?:Iris27024NoiseSupport.conservative(noiseFrames,noiseSeed27024)
+             }
++            val localStrength27051 = resolveLocalNoise27051(localNoise27051, mergedNoiseModel,
++                evidence27020, frames.size, shortCount27020, gainCount27020)
++            // Release the bounded local-noise arena before the full-resolution Resolve.
++            if (localNoise27051 != null) {
++                detachRenderTargets()
++                for (id in localNoise27051.current + intArrayOf(localNoise27051.scratch))
++                    releaseOwnedTexture(id, "27051 local noise moments")
++            }
+             PLog.i(SABRE_TAG,"27024 propagated NoiseModel read=${mergedNoiseModel.read.contentToString()} shot=${mergedNoiseModel.shot.contentToString()}")
+             Iris27024StageDump.current()?.let{dump->
+                 dump.capture("normal_coverage",accumulatedCoverage,coverageWidth,coverageHeight,GLES30.GL_RED,GLES30.GL_UNSIGNED_BYTE,1)
+@@ -2978,6 +2995,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 // The denoiser consumes the unencoded NORMAL+GAIN reference domain.
+                 mgcDenoiseReadNoise = mergedNoiseModel.read,
+                 mgcDenoiseShotNoise = mergedNoiseModel.shot,
++                mgcSpatialStrengthMap = localStrength27051,
+                 mgcDenoiseCorrelation = mergedNoiseModel.correlation,
+                 mgcDenoiseTuningSnr = finishRawDenoiseSnr,
+                 mgcSharpenTuningSnr = kernelTuning.referenceSnr,
+@@ -3200,6 +3218,90 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+         else -> 255f
+     }
+ 
++    // Capture-local donor-style /4 moments; a shared scratch avoids six full grids.
++    // All texture names predate the per-frame/auxiliary arenas. No fusion texture is written.
++    private class LocalNoise27051(val w:Int,val h:Int,val signal:Float,val current:IntArray,
++        var scratch:Int,val normalProgram:Int,val auxProgram:Int) {
++        val frames=IntArray(3)
++        var failed=false
++    }
++
++    private fun createLocalNoise27051(signal:Float,hasShort:Boolean,hasLong:Boolean):LocalNoise27051? {
++        if(!signal.isFinite()||signal<=0f)return null
++        val start=textures.size
++        return try {
++            val w=ceilDiv(width,4);val h=ceilDiv(height,4)
++            val normalProgram=linkProgram(Iris27020SabreAuxiliaryShaders.normalLocalSupport27051,"27051 NORMAL local noise")
++            val auxProgram=if(hasShort||hasLong)linkProgram(Iris27020SabreAuxiliaryShaders.auxiliaryLocalSupport27051,"27051 auxiliary local noise")else 0
++            val current=IntArray(3)
++            for(i in 0..2)if(i==0||i==1&&hasShort||i==2&&hasLong){
++                current[i]=createTexture(w,h,GLES30.GL_RGBA32F,GLES30.GL_NEAREST)
++                bindRenderTargets(intArrayOf(current[i]),"27051 local noise clear")
++                GLES30.glClearBufferfv(GLES30.GL_COLOR,0,floatArrayOf(0f,0f,0f,0f),0)
++            }
++            val scratch=createTexture(w,h,GLES30.GL_RGBA32F,GLES30.GL_NEAREST)
++            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER,0)
++            checkGlError("27051 local noise allocate")
++            LocalNoise27051(w,h,signal,current,scratch,normalProgram,auxProgram)
++        }catch(e:Exception){
++            if(e.message?.contains("0x507")==true||EGL14.eglGetCurrentContext()==EGL14.EGL_NO_CONTEXT)throw e
++            detachRenderTargets();releaseTexturesFrom(start);checkGlError("27051 local noise allocation recovery")
++            PLog.w(SABRE_TAG,"27051 local variance unavailable: ${e.message}");null
++        }
++    }
++
++    private fun resolveLocalNoise27051(local:LocalNoise27051?,model:MgcSabreMergedNoiseModel.Output,
++        evidence:Int,normalCount:Int,shortCount:Int,gainCount:Int):MgcSpatialStrengthMap? {
++        if(local==null||local.failed||local.frames[0]!=normalCount||
++            shortCount>0&&local.frames[1]!=shortCount||gainCount>0&&local.frames[2]!=gainCount||
++            shortCount+gainCount>0&&evidence==0)return null
++        val baseline=model.read[1]+model.shot[1]*local.signal
++        if(!baseline.isFinite()||baseline<=0f)return null
++        val start=textures.size
++        return try {
++            val packedWidth=ceilDiv(local.w,4)
++            val target=createTexture(packedWidth,local.h,GLES30.GL_RGBA32UI,GLES30.GL_NEAREST)
++            val program=linkProgram(Iris27020SabreAuxiliaryShaders.localNoiseResolve27051,"27051 local noise resolve")
++            GLES30.glUseProgram(program)
++            bindTexture(program,"uNormalLocal",0,local.current[0])
++            bindTexture(program,"uGainLocal",1,if(gainCount>0)local.current[2]else local.current[0])
++            bindTexture(program,"uShortLocal",2,if(shortCount>0)local.current[1]else local.current[0])
++            bindTexture(program,"uEvidence",3,if(evidence!=0)evidence else local.current[0])
++            uniform1i(program,"uHasGain",if(gainCount>0)1 else 0)
++            uniform1i(program,"uHasShort",if(shortCount>0)1 else 0)
++            uniform2i(program,"uLocalGrid",local.w,local.h)
++            uniform2i(program,"uOutputSize",width,height)
++            uniform2i(program,"uLocalRedSite",cfaPattern and 1,cfaPattern shr 1)
++            uniform1f(program,"uBaselineVariance",baseline)
++            draw(program,packedWidth,local.h,intArrayOf(target))
++            val rowWords=packedWidth*4
++            val words=ByteBuffer.allocateDirect(Math.multiplyExact(Math.multiplyExact(rowWords,local.h),Int.SIZE_BYTES))
++                .order(ByteOrder.nativeOrder()).asIntBuffer()
++            bindRenderTargets(intArrayOf(target),"27051 packed local variance")
++            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER,0)
++            GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT,4)
++            GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH,0)
++            GLES30.glReadPixels(0,0,packedWidth,local.h,GLES30.GL_RGBA_INTEGER,GLES30.GL_UNSIGNED_INT,words)
++            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER,0)
++            checkGlError("27051 packed local variance")
++            val values=ShortArray(local.w*local.h)
++            val row=IntArray(rowWords)
++            var nonIdentity=0
++            for(y in 0 until local.h){
++                words.get(row)
++                for(x in 0 until local.w){
++                    val v=row[x];check(v in 1..65535)
++                    values[y*local.w+x]=v.toShort();if(v!=256)nonIdentity++
++                }
++            }
++            DngCaptureDiagnostics.put("noise27051.localMap","${local.w}x${local.h} nonIdentity=$nonIdentity normal=$normalCount short=$shortCount long=$gainCount")
++            if(nonIdentity==0)null else MgcSpatialStrengthMap(local.w,local.h,values)
++        }catch(e:Exception){
++            if(e.message?.contains("0x507")==true||EGL14.eglGetCurrentContext()==EGL14.EGL_NO_CONTEXT)throw e
++            PLog.w(SABRE_TAG,"27051 local variance resolve unavailable: ${e.message}");null
++        }finally{detachRenderTargets();releaseTexturesFrom(start)}
++    }
++
+     private class SabreNoiseSupport27024(val w:Int,val h:Int,val program:Int,var current:IntArray,var next:IntArray) {
+         var failed=false
+         var frames=0
+@@ -3435,6 +3537,8 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+         supportModel27024: MgcSabreMergedNoiseModel.Frame? = null,
+         sampleOnly27024: Boolean = false,
+         censorTarget27047: Int = 0,
++        localNoise27051: LocalNoise27051? = null,
++        localOnly27051: Boolean = false,
+     ) {
+         GLES30.glUseProgram(program)
+         bindTexture(program, "uExtractedBayer", 0, extracted)
+@@ -3480,6 +3584,19 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+             check(auxRole27020==1 && !sampleOnly27024)
+             draw(program,width,height,intArrayOf(censorTarget27047));return
+         }
++        if(localOnly27051){
++            val local=checkNotNull(localNoise27051);val model=checkNotNull(supportModel27024)
++            val variance=model.read[1]+model.shot[1]*local.signal
++            val role=auxRole27020
++            check(variance.isFinite()&&variance>0f&&role in 0..2&&local.current[role]!=0)
++            uniform2i(program,"uLocalRedSite",cfaPattern and 1,cfaPattern shr 1)
++            uniform1f(program,"uLocalVariance",variance)
++            bindTexture(program,"uPriorLocal",4,local.current[role])
++            draw(program,local.w,local.h,intArrayOf(local.scratch))
++            val old=local.current[role];local.current[role]=local.scratch;local.scratch=old
++            local.frames[role]++
++            return
++        }
+         if(sampleOnly27024){
+             val stats=checkNotNull(support27024);val model=checkNotNull(supportModel27024)
+             uniform2i(program,"uSupportGrid",stats.w,stats.h)
+@@ -3514,6 +3631,19 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 PLog.w(SABRE_TAG,"27024 support gather unavailable: ${e.message}")
+             }
+         }
++        if(localNoise27051!=null&&!localNoise27051.failed&&supportModel27024!=null){
++            try{
++                renderSabreMerge(extracted,flow,covariance,weight,calibration,accumulatedColor,accumulatedWeightsGb,
++                    extractedWidth,extractedHeight,useFrameWeight,
++                    if(auxRole27020==0)localNoise27051.normalProgram else localNoise27051.auxProgram,
++                    auxRole27020,actualReference27020,auxSharpnessRamp27021,
++                    supportModel27024=supportModel27024,localNoise27051=localNoise27051,localOnly27051=true)
++            }catch(e:Exception){
++                if(e.message?.contains("0x507")==true||EGL14.eglGetCurrentContext()==EGL14.EGL_NO_CONTEXT)throw e
++                detachRenderTargets();localNoise27051.failed=true;checkGlError("27051 local noise gather recovery")
++                PLog.w(SABRE_TAG,"27051 local noise gather unavailable: ${e.message}")
++            }
++        }
+     }
+ 
+     private fun clearSabreAccumulators(
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt
+index 813e33680a3fccfa563db78c92b524928862e038..ee8292c9655b24291301739b563d5523aedc5e59 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27020SabreAuxiliaryShaders.kt
+@@ -354,6 +354,94 @@ internal object Iris27020SabreAuxiliaryShaders {
+             }
+         """.trimIndent().let{"\n"+it}
+     }
++    // bjzhou 562cf8a8 / 2f7d3d7b: local sum(w), sum(w² * variance) at FinishRaw /4.
++    // Reuse the exact existing physical RBF gather rather than substituting nominal
++    // rejection weights. All three RGB weights also qualify the HDR observation.
++    // The original coarse global model and sharpen support retain their ownership.
++    private fun localSupport27051(source: String): String {
++        var text = replaceOnce(source, "layout(location = 0) out vec4 oColorAndRWeight;", "vec4 oColorAndRWeight;")
++        text = replaceOnce(text, "layout(location = 1) out vec2 oWeightsGb;", "vec2 oWeightsGb;")
++        text = replaceOnce(text, "void main() {", "void gatherPixel27051() {")
++        text = replaceOnce(text, "vec2 referenceUv = gl_FragCoord.xy / vec2(uOutputSize);", """
++            ivec2 cellStart = 4 * ivec2(gl_FragCoord.xy);
++            ivec2 center = cellStart + min(ivec2(4), uOutputSize-cellStart)/2;
++            ivec2 fullPixel = min(center+uLocalRedSite, uOutputSize-ivec2(1));
++            vec2 referenceUv = (vec2(fullPixel)+0.5)/vec2(uOutputSize);
++        """.trimIndent())
++        text = replaceOnce(text, "uniform ivec2 uOutputSize;", """
++            uniform ivec2 uOutputSize;
++            uniform ivec2 uLocalRedSite;
++            uniform highp sampler2D uPriorLocal;
++            uniform float uLocalVariance;
++            layout(location=0) out vec4 oLocalMoments;
++        """.trimIndent())
++        return text + "\n" + """
++            void main() {
++                oColorAndRWeight=vec4(0.0);oWeightsGb=vec2(0.0);
++                gatherPixel27051();
++                vec4 previous=texelFetch(uPriorLocal,ivec2(gl_FragCoord.xy),0);
++                vec3 w=vec3(oColorAndRWeight.a,oWeightsGb);
++                if(previous.a<0.0 || any(isnan(w)) || any(isinf(w)) || any(lessThan(w,vec3(0.0)))) {
++                    oLocalMoments=vec4(0.0,0.0,0.0,-1.0);return;
++                }
++                oLocalMoments=previous+vec4(w,w.g*w.g*uLocalVariance);
++            }
++        """.trimIndent()
++    }
++    val normalLocalSupport27051 by lazy { localSupport27051(GlesMgcRawSabreShaders.merge) }
++    val auxiliaryLocalSupport27051 by lazy { localSupport27051(Iris27047SabreHdrShaders.shortGather) }
++
++    // Normalize to the existing propagated global variance, NOT the ideal all-frame
++    // variance: the latter would apply the same rejection correction twice.
++    // Each output texel packs four Q8 cells for the existing unsigned integer readback.
++    val localNoiseResolve27051 = """
++        #version 300 es
++        precision highp float; precision highp int; precision highp sampler2D;
++        uniform sampler2D uNormalLocal,uGainLocal,uShortLocal,uEvidence;
++        uniform ivec2 uLocalGrid,uOutputSize,uLocalRedSite;
++        uniform bool uHasGain,uHasShort;
++        uniform float uBaselineVariance;
++        layout(location=0) out uvec4 oStrength;
++        bool validMoments(vec4 v) {
++            return !any(isnan(v)) && !any(isinf(v)) && v.a>0.0 && all(greaterThan(v.rgb,vec3(1e-6)));
++        }
++        uint strengthAt(ivec2 p) {
++            if(any(greaterThanEqual(p,uLocalGrid)))return 256u;
++            ivec2 cellStart=p*4;
++            ivec2 q=min(cellStart+min(ivec2(4),uOutputSize-cellStart)/2+uLocalRedSite,uOutputSize-ivec2(1));
++            vec4 n=texelFetch(uNormalLocal,p,0);
++            if(!validMoments(n))return 256u;
++            float variance=n.a/(n.g*n.g);
++            if(uHasGain||uHasShort) {
++                vec4 ev=texelFetch(uEvidence,q,0);
++                // The censored lower-bound branch is brightness evidence, not an
++                // independent measured noise sample. Keep the established global
++                // denoise response for fully clipped cells without full observed SHORT.
++                if(ev.a>=0.98 && ev.g<1.0)return 256u;
++                if(uHasGain && ev.r>0.0) {
++                    vec4 g=texelFetch(uGainLocal,p,0);
++                    if(!validMoments(g))return 256u;
++                    float total=n.g+g.g;
++                    variance=(n.a+g.a)/(total*total);
++                }
++                if(uHasShort && ev.g>0.0) {
++                    vec4 sh=texelFetch(uShortLocal,p,0);
++                    if(!validMoments(sh))return 256u;
++                    float m=clamp(ev.g,0.0,1.0);
++                    variance=(1.0-m)*(1.0-m)*variance+m*m*sh.a/(sh.g*sh.g);
++                }
++            }
++            float q8=256.0*variance/uBaselineVariance;
++            if(isnan(q8)||isinf(q8)||q8<=0.0)return 256u;
++            return uint(clamp(round(q8),1.0,65535.0));
++        }
++        void main() {
++            ivec2 p=ivec2(gl_FragCoord.xy);p.x*=4;
++            oStrength=uvec4(strengthAt(p),strengthAt(p+ivec2(1,0)),
++                strengthAt(p+ivec2(2,0)),strengthAt(p+ivec2(3,0)));
++        }
++    """.trimIndent()
++
+     val normalSupport27024: String = support27024(GlesMgcRawSabreShaders.merge)
+     val shadowSupport27024: String = support27024(gather)
+     val supportResolve27024 = """
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt
+index 67c16baf2dec814c43d2853de34b9b097565c84a..deac07a1da6151490f21e6e72b80c4b29a92bf3b 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris26998MgcGpuDenoiseConfig.kt
+@@ -214,6 +214,10 @@ internal object Iris26998MgcGpuDenoiseConfig {
+             return null
+         }
+         val spatialStrengthMap = metadata.mgcSpatialStrengthMap.takeIf { useSpatialModel }
++            ?: metadata.mgcSpatialStrengthMap?.takeIf {
++                useSabreModel && adjustablePhoto27008 && it.width == (fullWidth+3)/4 &&
++                    it.height == (fullHeight+3)/4 && it.q8.size == it.width*it.height
++            }
+         if (useSpatialModel && spatialStrengthMap?.let {
+                 it.width == (fullWidth + 3) / 4 &&
+                     it.height == (fullHeight + 3) / 4 &&
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+index 6ed87e10a59a8616b9d370626e5c5b2cb577353b..d3aca858b989aca22958833285c621e28138f2aa 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+@@ -1259,7 +1259,7 @@ class RawDemosaicProcessor {
+                     MgcSpatialGpuDenoiseMode.SPATIAL_DEFAULT ->
+                         spatialOutputNoiseMetadata(denoiseMetadata)
+                     MgcSpatialGpuDenoiseMode.SABRE_DEFAULT ->
+-                        sabreOutputNoiseMetadata(denoiseMetadata)
++                        sabreOutputNoiseMetadata(denoiseMetadata).copy(mgcSpatialStrengthMap=denoiseMetadata.mgcSpatialStrengthMap)
+                     MgcSpatialGpuDenoiseMode.BYPASS_DEFAULT_DENOISE ->
+                         error("Bypass mode entered the MGC default-denoise boundary")
+                 }
+@@ -1279,7 +1279,10 @@ class RawDemosaicProcessor {
+                 val timing = MgcDenoiseTiming(com.hinnka.mycamera.processor.experimentc.original129.processor.RawStackRuntimeDebug.mgcDefaultDenoiseTimingEnabled)
+                 timing.awaitGpu("noiseInputGpuBoundary", ::checkGlError)
+                 val observedStackNoise = runCatching {
+-                    checkNotNull(mgcDenoise1291).observeRawStackNoise(workingFloatTexture, width, height, defaultDenoiseMetadata, timing)
++                    // Keep the measured global SNR/tuning exactly as in 27050. The /4 map
++                    // scales filtering once and must not also renormalize this fit.
++                    checkNotNull(mgcDenoise1291).observeRawStackNoise(workingFloatTexture, width, height,
++                        defaultDenoiseMetadata.copy(mgcSpatialStrengthMap=null), timing)
+                 }.onFailure { error ->
+                     PLog.w(TAG, "MGC $mode could not measure merged noise", error)
+                 }.getOrNull()
+diff --git a/app/version.properties b/app/version.properties
+index 0530a671ec7de26aad936b3b1c8a9d85d8ce2c6f..6e88277ecd45bd5dd0e5d3518ee9e1494b539110 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727050
+-VERSION_BUILD=27050
++VERSION_NAME=0.9727051
++VERSION_BUILD=27051
