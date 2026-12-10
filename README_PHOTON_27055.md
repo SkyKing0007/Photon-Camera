@@ -1,0 +1,2 @@
+27055 — Google LTM packaged curve-bank fix and fixed 9.8x synthetic HDR ratio.
+Upload STAGE_1_UPLOAD_FIRST to repo root, STAGE_2_UPLOAD_SECOND workflow to .github/workflows, then STAGE_3_UPLOAD_LAST trigger to repo root. Commit message in stage 1. Exact successful 27054 Actions runtime authority. The 27054 APK contains the uncompressed .bin asset (8,294,784 bytes); open it directly. Remove only ratio slider and preference read; Dehaze/DHA retain their 0–1 sliders. No change to HDR fusion, shadow/color, denoise, shaders or JPEG/R. Device IQ remains unverified.
