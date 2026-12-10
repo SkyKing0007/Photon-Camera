@@ -1,0 +1,1 @@
+27052 exact HDRNet PGTM transfer optimization. Upload STAGE_1_UPLOAD_FIRST to repo root, STAGE_2_UPLOAD_SECOND workflow to .github/workflows, then STAGE_3_UPLOAD_LAST trigger to repo root. Exact 27051 build procedure and mandatory real compilers preserved. No APK until successful Actions. Physical shutter latency changes deferred; capture remains byte-identical.
