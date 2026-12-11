@@ -1,0 +1,479 @@
+package com.hinnka.mycamera.processor.experimentc.original129.processor
+
+/** Previously validated HDR registration and censor-aware support, feeding existing Sabre. */
+internal object Iris27047SabreHdrShaders {
+    val guide47 = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(location=0) out vec4 guide;
+        uniform highp sampler2D rawQuad;
+        uniform vec4 black;
+        uniform float white,ratio;
+        uniform int cfa;
+        int refl(int x,int n){if(n<=1)return 0;int t=2*(n-1),r=((x%t)+t)%t;return min(r,t-r);}
+        vec2 greens(ivec2 p){vec4 r=max((texelFetch(rawQuad,p,0)-black)/max(vec4(white)-black,vec4(1.)),vec4(0.));return (cfa==0||cfa==3)?r.gb:r.ra;}
+        void main(){
+            ivec2 p=ivec2(gl_FragCoord.xy),sz=textureSize(rawQuad,0);
+            const float k[5]=float[5](.054488685,.24420134,.40261995,.24420134,.054488685);
+            float sum=0.;for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){ivec2 q=p+ivec2(x,y);q=ivec2(refl(q.x,sz.x),refl(q.y,sz.y));vec2 g=greens(q);sum+=k[x+2]*k[y+2]*.5*(g.x+g.y);}
+            float v=min(sum*ratio,1.);vec2 g=greens(p);float bad=(max(g.x,g.y)>=.98||v>=.98)?1.:0.;
+            guide=vec4(round(255.*log(1.+15.*v)/log(16.))/255.,bad,0.,0.);
+        }
+    """.trimIndent()
+    val pyramid47 = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(location=0) out vec4 guide;
+        uniform highp sampler2D source;
+        int refl(int x,int n){if(n<=1)return 0;int t=2*(n-1),r=((x%t)+t)%t;return min(r,t-r);}
+        void main(){
+            ivec2 p=ivec2(gl_FragCoord.xy)*2,sz=textureSize(source,0);const float k[5]=float[5](.0625,.25,.375,.25,.0625);
+            float sum=0.,bad=0.;for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){ivec2 q=p+ivec2(x,y);q=ivec2(refl(q.x,sz.x),refl(q.y,sz.y));vec2 z=texelFetch(source,q,0).rg;sum+=k[x+2]*k[y+2]*z.x;bad=max(bad,z.y);}
+            guide=vec4(sum,bad,0.,0.);
+        }
+    """.trimIndent()
+    val features47 = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(local_size_x=8,local_size_y=8) in;
+        layout(std430,binding=0) buffer Points { vec4 pts[]; };
+        uniform highp sampler2D guide;
+        uniform ivec2 grid;
+        shared float quality[64];shared vec2 positions[64];
+        void main(){
+            ivec2 tile=ivec2(gl_WorkGroupID.xy),sz=textureSize(guide,0);int idx=int(gl_LocalInvocationIndex);
+            ivec2 lo=tile*sz/grid,hi=(tile+1)*sz/grid;ivec2 p=lo+(ivec2(gl_LocalInvocationID.xy)*2+1)*(hi-lo)/16;
+            quality[idx]=-1.;positions[idx]=vec2(p);
+            if(all(greaterThanEqual(p,ivec2(12)))&&all(lessThan(p,sz-12))){
+                bool clean=true;float a=0.,b=0.,c=0.;for(int y=-5;y<=5;y++)for(int x=-5;x<=5;x++){ivec2 q=p+ivec2(x,y);if(texelFetch(guide,q,0).g>.5)clean=false;if(abs(x)<=3&&abs(y)<=3){float dx=.5*(texelFetch(guide,q+ivec2(1,0),0).r-texelFetch(guide,q-ivec2(1,0),0).r);float dy=.5*(texelFetch(guide,q+ivec2(0,1),0).r-texelFetch(guide,q-ivec2(0,1),0).r);a+=dx*dx;b+=dx*dy;c+=dy*dy;}}
+                if(clean)quality[idx]=.5*(a+c-length(vec2(a-c,2.*b)));
+            }
+            barrier();
+            if(idx==0){int best=0;for(int i=1;i<64;i++)if(quality[i]>quality[best])best=i;pts[tile.y*grid.x+tile.x]=vec4(positions[best],quality[best],quality[best]>.00005?1.:0.);}
+        }
+    """.trimIndent()
+    val track47 = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(local_size_x=32) in;
+        layout(std430,binding=0) readonly buffer Points { vec4 pts[]; };
+        layout(std430,binding=1) writeonly buffer Matches { vec4 matches[]; };
+        uniform highp sampler2D r0,r1,r2,r3,d0,d1,d2,d3;
+        uniform int count;
+        // Work in index coordinates. Exposure normalization has already occurred in
+        // the guide. Local zero-mean correlation permits small gain/offset mismatch.
+        vec2 clampIndex(vec2 p,ivec2 sz){return clamp(p,vec2(0.),vec2(sz-1));}
+        float pix(sampler2D t,vec2 p){ivec2 sz=textureSize(t,0);return texture(t,(clampIndex(p,sz)+.5)/vec2(sz)).r;}
+        float sampleGuide(bool rev,bool dest,int level,vec2 p){bool alt=rev!=dest;
+            if(alt){if(level==0)return pix(d0,p);if(level==1)return pix(d1,p);if(level==2)return pix(d2,p);return pix(d3,p);}
+            if(level==0)return pix(r0,p);if(level==1)return pix(r1,p);if(level==2)return pix(r2,p);return pix(r3,p);
+        }
+        float cost(bool rev,int level,vec2 a,vec2 b){
+            float sa=0.,sb=0.,aa=0.,bb=0.,ab=0.;const float n=81.;
+            for(int y=-4;y<=4;y++)for(int x=-4;x<=4;x++){vec2 o=vec2(x,y);float p=sampleGuide(rev,false,level,a+o),q=sampleGuide(rev,true,level,b+o);sa+=p;sb+=q;aa+=p*p;bb+=q*q;ab+=p*q;}
+            float va=aa-sa*sa/n,vb=bb-sb*sb/n;return va>.000025&&vb>.000025?1.-clamp((ab-sa*sb/n)*inversesqrt(va*vb),-1.,1.):3.;
+        }
+        vec3 track(bool rev,vec2 from){vec2 shift=vec2(0.);float best=3.;
+            for(int level=3;level>=0;level--){vec2 a=from/float(1<<level);if(level<3)shift*=2.;vec2 start=shift,win=shift;best=3.;int radius=level==3?3:2;
+                for(int y=-3;y<=3;y++)for(int x=-3;x<=3;x++){if(abs(x)>radius||abs(y)>radius)continue;vec2 s=start+vec2(x,y);float z=cost(rev,level,a,a+s);if(z<best){best=z;win=s;}}
+                // Two-axis parabolic refinement about the actual best offset, bounded
+                // to its adjacent samples; no free interpolation of a confidence mask.
+                float left=cost(rev,level,a,a+win-vec2(1,0)),right=cost(rev,level,a,a+win+vec2(1,0));float up=cost(rev,level,a,a+win-vec2(0,1)),down=cost(rev,level,a,a+win+vec2(0,1));float cx=left+right-2.*best,cy=up+down-2.*best;
+                shift=win+vec2(cx>1e-6?clamp(.5*(left-right)/cx,-.5,.5):0.,cy>1e-6?clamp(.5*(up-down)/cy,-.5,.5):0.);
+            }
+            return vec3(from+shift,best);
+        }
+        void main(){uint id=gl_GlobalInvocationID.x;if(id>=uint(count))return;vec4 p=pts[id];matches[id]=vec4(p.xy,0.,0.);if(p.w<.5)return;
+            vec3 q=track(false,p.xy);ivec2 sz=textureSize(d0,0);ivec2 a=ivec2(round(q.xy));if(q.z>.32||length(q.xy-p.xy)>=32.||any(lessThan(a,ivec2(5)))||any(greaterThanEqual(a,sz-5)))return;
+            for(int y=-5;y<=5;y++)for(int x=-5;x<=5;x++)if(texelFetch(d0,a+ivec2(x,y),0).g>.5)return;
+            vec3 back=track(true,q.xy);if(back.z>.32||length(back.xy-p.xy)>=.6)return;
+            matches[id]=vec4(p.xy,q.xy);
+        }
+    """.trimIndent()
+    val patch47 = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(location=0) out vec4 moments;
+        uniform highp sampler2D normalRaw,donorRaw;
+        uniform vec4 normalBlack,donorBlack;
+        uniform float normalWhite,donorWhite;
+        uniform ivec2 grid;
+        uniform int cfa;
+        uniform vec3 h0,h1,h2;
+        // Physical phase order in textures; canonical R,Gr,Gb,B output for the
+        // preserved Iris physical flat-patch calibration solver.
+        int phase(int c){if(cfa==1)return c^1;if(cfa==2)return c^2;if(cfa==3)return c^3;return c;}
+        vec2 warp(vec2 p){vec3 q=vec3(p,1.);return vec2(dot(h0,q),dot(h1,q))/dot(h2,q);}
+        void main(){
+            moments=vec4(0.);ivec2 outp=ivec2(gl_FragCoord.xy),sz=textureSize(normalRaw,0);
+            int c=outp.x%4,ph=phase(c);vec2 offset=vec2(float(ph%2),float(ph/2))*.5-.25;
+            ivec2 centre=ivec2((vec2(outp.x/4,outp.y)+.5)*vec2(sz)/vec2(grid));ivec2 p=centre-4;
+            vec2 shift=warp(vec2(centre)+offset)-offset-vec2(centre);
+            if(any(isnan(shift))||any(isinf(shift)))return;
+            for(int y=0;y<=1;y++)for(int x=0;x<=1;x++){vec2 q=vec2(p+ivec2(x,y)*7);if(length(warp(q+offset)-offset-q-shift)>.25)return;}
+            vec2 d=vec2(p)+shift;ivec2 a=ivec2(floor(d));vec2 t=fract(d);
+            if(any(lessThan(p,ivec2(0)))||any(lessThan(a,ivec2(0)))||any(greaterThanEqual(p+7,sz))||any(greaterThanEqual(a+8,sz)))return;
+            vec4 weight=vec4((1.-t.x)*(1.-t.y),t.x*(1.-t.y),(1.-t.x)*t.y,t.x*t.y);
+            float mr=0.,rr=0.;vec4 ma=vec4(0.),aa=vec4(0.);int n=0;
+            float rn=max(normalWhite-normalBlack[ph],1.),an=max(donorWhite-donorBlack[ph],1.);
+            for(int y=0;y<8;y++)for(int x=0;x<8;x++){
+                ivec2 delta=ivec2(x,y);float r=(texelFetch(normalRaw,p+delta,0)[ph]-normalBlack[ph])/rn;
+                ivec2 q=a+delta;vec4 s=(vec4(texelFetch(donorRaw,q,0)[ph],texelFetch(donorRaw,q+ivec2(1,0),0)[ph],texelFetch(donorRaw,q+ivec2(0,1),0)[ph],texelFetch(donorRaw,q+1,0)[ph])-donorBlack[ph])/an;
+                if(r>.95||any(greaterThan(s,vec4(.95))))return;
+                n++;float dr=r-mr;vec4 ds=s-ma;mr+=dr/float(n);ma+=ds/float(n);rr+=dr*(r-mr);aa+=ds*(s-ma);
+            }
+            // Never derive a sensor variance from an interpolated RAW sample.
+            moments=vec4(mr,dot(weight,ma),rr/63.,dot(weight,aa)/63.);
+        }
+    """.trimIndent()
+    val register47 = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(location=0) out vec4 registeredRaw;
+        layout(location=1) out vec4 registration;
+        uniform highp sampler2D donorRaw;
+        uniform vec3 h0,h1,h2;
+        uniform vec4 black;
+        uniform float white;
+        uniform int admitted;
+        // H maps reference Bayer-quad *index* coordinates to donor coordinates.
+        // Phase offsets are relative to the centre of the quad. Never interpolate
+        // different CFA sites together, or treat a non-contributing clipped tap as evidence.
+        void main(){
+            registeredRaw=black;registration=vec4(0.);
+            if(admitted==0)return;
+            ivec2 size=textureSize(donorRaw,0);vec2 at=vec2(ivec2(gl_FragCoord.xy));
+            bool inside=true,censored=false;
+            vec4 rawValues=black;
+            for(int p=0;p<4;p++){
+                vec2 phase=vec2(float(p%2),float(p/2))*.5-.25;
+                vec3 coord=vec3(at+phase,1.);float den=dot(h2,coord);
+                if(den<=0.||isnan(den)||isinf(den)){inside=false;continue;}
+                vec2 uv=vec2(dot(h0,coord),dot(h1,coord))/den-phase;
+                if(any(isnan(uv))||any(isinf(uv))||any(lessThan(uv,vec2(0.)))||any(greaterThan(uv,vec2(size-1)))){inside=false;continue;}
+                ivec2 lo=ivec2(floor(uv));vec2 t=fract(uv);float total=0.;
+                float threshold=black[p]+.98*(white-black[p]);
+                for(int y=0;y<2;y++)for(int x=0;x<2;x++){
+                    float w=(x==0?1.-t.x:t.x)*(y==0?1.-t.y:t.y);
+                    if(w<=0.)continue;
+                    ivec2 pos=lo+ivec2(x,y);
+                    if(any(greaterThanEqual(pos,size))){inside=false;continue;}
+                    float v=texelFetch(donorRaw,pos,0)[p];
+                    if(isnan(v)||isinf(v)){inside=false;continue;}
+                    total+=w*v;
+                    censored=censored||v>=threshold;
+                }
+                rawValues[p]=total;
+            }
+            if(!inside){registeredRaw=black;return;}
+            registeredRaw=rawValues;
+            vec4 n=max((registeredRaw-black)/max(vec4(white)-black,vec4(1.)),vec4(0.));
+            registration=vec4(1.,censored?1.:0.,max(max(n.r,n.g),max(n.b,n.a)),0.);
+        }
+    """.trimIndent()
+    val compare47 = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(location=0) out vec4 classified;
+        uniform highp sampler2D normalRaw, registeredRaw, registration;
+        uniform vec4 normalBlack,donorBlack,normalShot,normalRead,donorShot,donorRead;
+        uniform float normalWhite,donorWhite,ratio;
+        uniform int roleLong;
+        float peak(vec4 v){return max(max(v.r,v.g),max(v.b,v.a));}
+        vec4 normalAt(ivec2 p){return max((texelFetch(normalRaw,p,0)-normalBlack)/max(vec4(normalWhite)-normalBlack,vec4(1.)),vec4(0.));}
+        void main(){
+            ivec2 pos=ivec2(gl_FragCoord.xy),hi=textureSize(normalRaw,0)-1;
+            vec4 r=texelFetch(registration,pos,0);
+            classified=vec4(0.);if(r.x<=0.)return;
+            vec4 n=normalAt(pos),s=max((texelFetch(registeredRaw,pos,0)-donorBlack)/max(vec4(donorWhite)-donorBlack,vec4(1.)),vec4(0.));
+            float p=peak(n),lo=p,top=p;
+            for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
+                float z=peak(normalAt(clamp(pos+ivec2(x,y),ivec2(0),hi)));lo=min(lo,z);top=max(top,z);
+            }
+            vec4 z=s*ratio;
+            vec4 delta=mix(abs(n-z),max(n-z,vec4(0.)),greaterThanEqual(n,vec4(.98)));
+            bool observed=r.y<=0.;
+            bool bad=observed && peak(delta)>.025+.15*p+.7*(top-lo);
+            bool benefit=true;float strength=r.z;
+            if(roleLong!=0){
+                vec4 nv=normalShot*n+normalRead,sv=(donorShot*s+donorRead)*ratio*ratio;
+                benefit=all(greaterThan(nv,vec4(0.)))&&all(greaterThan(sv,vec4(0.)))&&
+                    all(lessThan(sv,.90*nv))&&!any(isnan(nv))&&!any(isnan(sv))&&!any(isinf(nv))&&!any(isinf(sv));
+                vec4 advantage=pow(max(nv/max(sv,vec4(1e-20)),vec4(1.)),vec4(.85));
+                strength=benefit?clamp(min(min(advantage.r,advantage.g),min(advantage.b,advantage.a)),1.,4.):0.;
+            }
+            // Censored SHORT samples are distinct from observed color. A LONG
+            // that clips is neither useful shadow evidence nor HDR highlight evidence.
+            classified=vec4(observed&&benefit?1.:0.,!observed&&roleLong==0?1.:0.,strength,bad?1.:0.);
+        }
+    """.trimIndent()
+    val density47 = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(location=0) out vec4 density;
+        uniform highp sampler2D source;
+        uniform ivec2 direction;
+        // Match the prior symmetric reflected border; clamp explicitly for small fixtures.
+        int reflectIndex(int a,int n){if(n<=1)return 0;int period=2*(n-1);int b=((a%period)+period)%period;return min(b,period-b);}
+        void main(){
+            ivec2 p=ivec2(gl_FragCoord.xy),sz=textureSize(source,0);
+            float total=0.;for(int k=-3;k<=3;k++){ivec2 q=p+direction*k;q=ivec2(reflectIndex(q.x,sz.x),reflectIndex(q.y,sz.y));total+=texelFetch(source,q,0).a;}
+            density=vec4(0.,0.,0.,total/7.);
+        }
+    """.trimIndent()
+    val support47 = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(location=0) out vec4 support;
+        uniform highp sampler2D classification,density;
+        void main(){
+            ivec2 p=ivec2(gl_FragCoord.xy);vec4 c=texelFetch(classification,p,0);
+            float d=texelFetch(density,p,0).a;
+            float quality=(1.-smoothstep(.08,.35,d))*c.x;
+            support=vec4(quality,c.y,clamp(c.z,0.,4.),d);
+        }
+    """.trimIndent()
+    val demand47 = """
+        #version 310 es
+        precision highp float;
+        precision highp int;
+        layout(location=0) out vec4 demand;
+        uniform highp sampler2D normalRaw;
+        uniform vec4 black;
+        uniform float white;
+        float base(ivec2 p){vec4 v=max((texelFetch(normalRaw,p,0)-black)/max(vec4(white)-black,vec4(1.)),vec4(0.));return smoothstep(.75,.98,max(max(v.r,v.g),max(v.b,v.a)));}
+        int ref(int a,int n){if(n<=1)return 0;int period=2*(n-1);int b=((a%period)+period)%period;return min(b,period-b);}
+        void main(){
+            ivec2 p=ivec2(gl_FragCoord.xy),sz=textureSize(normalRaw,0);float b=base(p),sum=0.,norm=0.;
+            for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){
+                float w=exp(-float(x*x+y*y)/1.62);ivec2 q=p+ivec2(x,y);q=ivec2(ref(q.x,sz.x),ref(q.y,sz.y));sum+=base(q)*w;norm+=w;
+            }
+            float m=b>=1.?1.:min(b,sum/norm+.08);demand=vec4(m,0.,0.,0.);
+        }
+    """.trimIndent()
+    // Only the local observed support and highlight scope enter Sabre; never
+    // smooth a validity classification into a positive observation.
+    val shortWeight = """
+        #version 300 es
+        precision highp float; precision highp int; precision highp sampler2D;
+        uniform sampler2D uSupport,uDemand,uReference,uRegistered,uCertificate;
+        uniform vec4 uRefBlack,uAltBlack;uniform float uWhite,uRatio;
+        layout(location=0) out vec2 oWeight;
+        // A fully censored reference can use same-phase local slope
+        // consistency instead of requiring an almost-flat donor edge. No support propagation.
+        bool fullWitnessCell(ivec2 q,ivec2 sz,out vec4 v){
+            v=vec4(0.);
+            if(any(lessThan(q,ivec2(0)))||any(greaterThanEqual(q,sz)))return false;
+            vec4 t=texelFetch(uSupport,q,0);
+            if(t.g<=0.||t.a>=.35)return false;
+            vec4 n=(texelFetch(uReference,q,0)-uRefBlack)/max(vec4(uWhite)-uRefBlack,vec4(1.));
+            v=(texelFetch(uRegistered,q,0)-uAltBlack)/max(vec4(uWhite)-uAltBlack,vec4(1.))*uRatio;
+            return all(greaterThanEqual(n,vec4(.98)))&&all(greaterThanEqual(v,n))&&!any(isnan(v))&&!any(isinf(v));
+        }
+        bool agrees(vec4 a,vec4 b){return all(lessThanEqual(abs(a-b),.15*max(a,b)));}
+        bool phaseEdge(ivec2 p,ivec2 q,ivec2 sz){
+            vec4 a,b,c;
+            if(!fullWitnessCell(p,sz,a)||!fullWitnessCell(q,sz,b))return false;
+            if(agrees(a,b))return true;
+            ivec2 d=q-p;
+            if(fullWitnessCell(p-d,sz,c)&&agrees(a,.5*(c+b)))return true;
+            if(fullWitnessCell(q+d,sz,c)&&agrees(b,.5*(a+c)))return true;
+            return false;
+        }
+        // A curved highlight rim can reach independently accepted anchors without a
+        // straight path. Fixed three-hop search inside the existing density window.
+        // No recursive certification: only original density-qualified anchors count.
+        bool curvedWitness(ivec2 p,ivec2 sz){
+            int queue[49];bool visited[49];int depth[49];
+            for(int i=0;i<49;i++)visited[i]=false;
+            queue[0]=24;depth[0]=0;visited[24]=true;int end=1,count=0;
+            for(int i=0;i<49;i++){
+                if(i>=end)break;
+                int t=queue[i];ivec2 a=p+ivec2(t%7-3,t/7-3);
+                if(t!=24&&texelFetch(uSupport,a,0).a<.08){count++;if(count>=2)return true;}
+                if(depth[i]>=3)continue;
+                for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
+                    if(x==0&&y==0)continue;
+                    ivec2 off=ivec2(t%7,t/7)+ivec2(x,y);
+                    if(any(lessThan(off,ivec2(0)))||any(greaterThanEqual(off,ivec2(7))))continue;
+                    int j=off.y*7+off.x;if(visited[j])continue;
+                    if(!phaseEdge(a,a+ivec2(x,y),sz))continue;
+                    visited[j]=true;queue[end]=j;depth[end]=depth[i]+1;end++;
+                }
+            }
+            return false;
+        }
+        bool legacyWitness(ivec2 p,ivec2 sz,vec4 z){
+                int witnesses=0;
+                // Bounded straight paths through actual censored cells, with
+                // stepwise physical continuity rather than flat-intensity matching.
+                // A smooth brightness gradient can be legitimate inside clipping.
+                for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
+                    if(dx==0&&dy==0)continue;
+                    vec4 previous=z;
+                    for(int k=1;k<=3;k++){
+                        ivec2 q=p+k*ivec2(dx,dy);
+                        if(any(lessThan(q,ivec2(0)))||any(greaterThanEqual(q,sz)))break;
+                        vec4 t=texelFetch(uSupport,q,0);
+                        if(t.g<=0. || t.a>=.35)break;
+                        vec4 nq=(texelFetch(uReference,q,0)-uRefBlack)/max(vec4(uWhite)-uRefBlack,vec4(1.));
+                        if(any(lessThan(nq,vec4(.98))))break;
+                        vec4 zq=(texelFetch(uRegistered,q,0)-uAltBlack)/max(vec4(uWhite)-uAltBlack,vec4(1.))*uRatio;
+                        if(any(isnan(zq))||any(isinf(zq))||any(lessThan(zq,nq)))break;
+                        if(any(greaterThan(abs(zq-previous),.15*max(zq,previous))))break;
+                        if(t.a<.08)witnesses++;
+                        previous=zq;
+                    }
+                }
+                return witnesses>=2;
+        }
+        void main(){ivec2 p=ivec2(gl_FragCoord.xy);
+            vec4 s=texelFetch(uSupport,p,0);
+            oWeight=vec2(s.g>0.0?0.0:clamp(s.r,0.0,1.0)*texelFetch(uDemand,p,0).r,0.0);
+            if(s.g<=0.)return;
+            ivec2 cs=textureSize(uCertificate,0),sz=textureSize(uReference,0);
+            ivec2 cp=clamp(ivec2((vec2(p)+.5)*vec2(cs)/vec2(sz)),ivec2(0),cs-1);
+        
+            vec4 n=(texelFetch(uReference,p,0)-uRefBlack)/max(vec4(uWhite)-uRefBlack,vec4(1.));
+            bool partial=any(lessThan(n,vec4(.98)));
+            if(partial && all(lessThan(n,vec4(.98))))return;
+            vec4 z=(texelFetch(uRegistered,p,0)-uAltBlack)/max(vec4(uWhite)-uAltBlack,vec4(1.))*uRatio;
+            // Do not claim a censored lower bound when any phase contradicts the
+            // original radiometric safety tolerance. No observed support is restored.
+            if(any(lessThan(z,n-vec4(.025+.15)))||any(isnan(z))||any(isinf(z)))return;
+            // Preserve observed RGB rejection. A fully clipped reference can
+            // retain its own compatible censored lower bound if adjacent directly
+            // accepted witnesses corroborate it; no recursive support or borrowed radiance.
+            if(partial){
+                if(texelFetch(uCertificate,cp,0).r<0.)return;
+                vec4 phaseLo=n,phaseHi=n;
+                for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
+                    ivec2 q=clamp(p+ivec2(dx,dy),ivec2(0),sz-1);
+                    vec4 nq=(texelFetch(uReference,q,0)-uRefBlack)/max(vec4(uWhite)-uRefBlack,vec4(1.));
+                    phaseLo=min(phaseLo,nq);phaseHi=max(phaseHi,nq);
+                }
+                // Same .7 local contrast coefficient as current observed radiometry, per phase.
+                vec4 tol=vec4(.175)+.7*(phaseHi-phaseLo);
+                if(s.a>=.08 || any(greaterThan(mix(abs(z-n),max(n-z,vec4(0.)),greaterThanEqual(n,vec4(.98))),tol)))return;
+            }
+            bool certified=s.a<.08 || (s.a<.35 && texelFetch(uCertificate,cp,0).r>.5);
+            if(!certified){
+                if(s.a>=.35 || any(lessThan(z,n)))return;
+                int witnesses=0;
+                // Bounded straight paths through actual censored cells, with
+                // stepwise physical continuity rather than flat-intensity matching.
+                // A smooth brightness gradient can be legitimate inside clipping.
+                for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
+                    if(dx==0&&dy==0)continue;
+                    vec4 previous=z;
+                    for(int k=1;k<=6;k++){
+                        ivec2 q=p+k*ivec2(dx,dy);
+                        if(any(lessThan(q,ivec2(0)))||any(greaterThanEqual(q,sz)))break;
+                        vec4 t=texelFetch(uSupport,q,0);
+                        if(t.g<=0. || t.a>=.35)break;
+                        vec4 nq=(texelFetch(uReference,q,0)-uRefBlack)/max(vec4(uWhite)-uRefBlack,vec4(1.));
+                        if(any(lessThan(nq,vec4(.98))))break;
+                        vec4 zq=(texelFetch(uRegistered,q,0)-uAltBlack)/max(vec4(uWhite)-uAltBlack,vec4(1.))*uRatio;
+                        if(any(isnan(zq))||any(isinf(zq))||any(lessThan(zq,nq)))break;
+                        if(!agrees(zq,previous)){
+                            // Keep the original 15% residual budget, test it against
+                            // independently sampled same-phase linear slopes. The path
+                            // length is bounded by the 7x7 mismatch-density diameter.
+                            ivec2 d=ivec2(dx,dy);vec4 before,after;
+                            bool smoothSlope=false;
+                            if(fullWitnessCell(q-2*d,sz,before))smoothSlope=agrees(previous,.5*(before+zq));
+                            if(fullWitnessCell(q+d,sz,after))smoothSlope=smoothSlope||agrees(zq,.5*(previous+after));
+                            if(!smoothSlope)break;
+                        }
+                        if(t.a<.08)witnesses++;
+                        previous=zq;
+                    }
+                }
+                if(texelFetch(uCertificate,cp,0).r<.1){if(!legacyWitness(p,sz,z))return;}
+                else if(witnesses<2&&!curvedWitness(p,sz))return;
+            }
+            oWeight.g=1.;
+        }
+    """.trimIndent()
+    // LONG uses the same coherent support but the unchanged physical shadow
+    // scope. The common reference-domain variance check happens before this
+    // weight. Never make a clipped donor a shadow observation.
+    val longWeight = """
+        #version 300 es
+        precision highp float; precision highp int; precision highp sampler2D;
+        uniform sampler2D uSupport,uReference;
+        uniform vec4 uBlack; uniform float uWhite,uRatio,uSharpness;
+        layout(location=0) out vec2 oWeight;
+        void main(){ivec2 p=ivec2(gl_FragCoord.xy);
+            vec4 s=texelFetch(uSupport,p,0);
+            vec4 q=max((texelFetch(uReference,p,0)-uBlack)/max(vec4(uWhite)-uBlack,vec4(1)),vec4(0));
+            float y=dot(q,vec4(.25));float k=sqrt(max(.01,uRatio));
+            float scope=1.-smoothstep(.80*k,.88*k,sqrt(y));
+            oWeight=vec2(clamp(s.r,0.,1.)*scope*mix(1.,clamp(s.b,1.,4.),clamp(uSharpness,0.,1.)),0.);
+        }
+    """.trimIndent()
+    val longSupport by lazy { Iris27020SabreAuxiliaryShaders.support27024(shortGather) }
+    // Reuse the native NORMAL RBF arithmetic, not the old independent bilinear
+    // SHORT demosaic. The WIP7/8 tap exclusion is applied to the actual stencil.
+    val shortGather: String by lazy {
+        fun String.once(a:String,b:String):String {
+            val i=indexOf(a);check(i>=0 && indexOf(a,i+a.length)<0){"27047 native Sabre anchor $a"}
+            return replaceRange(i,i+a.length,b)
+        }
+        GlesMgcRawSabreShaders.merge
+            .once("uniform vec4 uBlackLevelsTimesGains;", "uniform vec4 uBlackLevelsTimesGains;\nuniform vec4 uNativeClipEnd;")
+            .once("vec4 cornerWeights = vec4(", """
+                vec4 clip = swizzleForType(uNativeClipEnd,type);
+                for(int iy=0;iy<3;iy++)for(int ix=0;ix<3;ix++){
+                    int bucket=(ix==1?1:0)+(iy==1?2:0);
+                    if(bayerValue[ix][iy]>=clip[bucket])weights[ix][iy]=0.0;
+                }
+                vec4 cornerWeights = vec4(
+            """.trimIndent())
+            .once("vec2 sampleUv = mirrorUvs(referenceUv + flow.xy);", """
+                vec2 sampleUv = referenceUv + flow.xy;
+                vec2 margin=max(uFrameBorderPadded.xy,2.0/vec2(uOutputSize));
+                if(any(isnan(flow))||any(isinf(flow))||any(lessThan(sampleUv,margin))||any(greaterThan(sampleUv,vec2(1.0)-margin))){
+                    oColorAndRWeight=vec4(0.0);oWeightsGb=vec2(0.0);return;
+                }
+            """.trimIndent())
+            .once("accumulatedColor *= frameWeight;", """
+                ivec2 sz=textureSize(uRejection,0);
+                frameWeight=texelFetch(uRejection,clamp(ivec2(referenceUv*vec2(sz)),ivec2(0),sz-1),0).r;
+                // Each donor must provide a complete RGB observation. Preserve the
+                // original RBF per-channel normalization, then apply one scalar.
+                if(frameWeight<=0.0 || any(lessThanEqual(accumulatedWeight,vec3(0.0)))||
+                    any(isnan(accumulatedColor))||any(isinf(accumulatedColor))){
+                    oColorAndRWeight=vec4(0.0);oWeightsGb=vec2(0.0);return;
+                }
+                accumulatedColor/=accumulatedWeight;
+                accumulatedWeight=vec3(1.0);
+                accumulatedColor *= frameWeight;
+            """.trimIndent())
+    }
+    val censorGather: String by lazy {
+        fun String.once(a:String,b:String):String {
+            val i=indexOf(a);check(i>=0 && indexOf(a,i+a.length)<0){"27047 censor Sabre anchor $a"}
+            return replaceRange(i,i+a.length,b)
+        }
+        shortGather
+            .once("layout(location = 1) out vec2 oWeightsGb;", "")
+            .once("if(bayerValue[ix][iy]>=clip[bucket])weights[ix][iy]=0.0;", "bayerValue[ix][iy]=min(bayerValue[ix][iy],clip[bucket]);")
+            .replace("oColorAndRWeight=vec4(0.0);oWeightsGb=vec2(0.0);return;", "discard;")
+            .once("),sz-1),0).r;", "),sz-1),0).g;")
+            .once("accumulatedColor *= frameWeight;", "")
+            .once("accumulatedWeight *= frameWeight;", "")
+            .once("oColorAndRWeight = vec4(accumulatedColor, accumulatedWeight.r);", "oColorAndRWeight = vec4(accumulatedColor, 1.0);")
+            .once("oWeightsGb = accumulatedWeight.gb;", "")
+            .also { check("oWeightsGb" !in it) }
+    }
+}

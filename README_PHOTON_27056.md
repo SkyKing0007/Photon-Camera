@@ -1,0 +1,1 @@
+27056 — actual auxiliary exposure acceptance, continuous highlight recovery with local motion guard, advanced chroma default ON and luma 0–6. Upload stage 1 to repo root, stage 2 workflow to .github/workflows, then stage 3 trigger to repo root. Exact successful 27055 compiled authority; same build mechanics. Device IQ remains unverified.
