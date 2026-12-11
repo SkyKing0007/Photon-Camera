@@ -1,0 +1,247 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngProfileGainTableRenderShader.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngProfileGainTableRenderShader.kt
+index afbf14ba67e63a2f2bc95c0a574febc49f734653..4d7ab1feae951fb97607d2d07aac286de862f7da 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngProfileGainTableRenderShader.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/DngProfileGainTableRenderShader.kt
+@@ -5,6 +5,7 @@ internal object DngProfileGainTableRenderShader {
+     val GLSL = """
+         uniform sampler2D uProfileGainTableMap;
+         uniform int uProfileGainEnabled;
++        uniform int uPgtmEdgeGuard27058;
+         uniform ivec3 uProfileGainTableSize;
+         uniform vec4 uProfileGainGrid;
+         uniform vec4 uProfileGainWeights0;
+@@ -44,12 +45,11 @@ internal object DngProfileGainTableRenderShader {
+                 uProfileGainGamma);
+         }
+ 
+-        float profileGainTableGainAtInput(float normalizedInput) {
++        float profileGainTableGainAtUv27058(float normalizedInput, vec2 globalUv) {
+             if (uProfileGainEnabled == 0) return 1.0;
+             int mapH = max(uProfileGainTableSize.x, 1);
+             int mapV = max(uProfileGainTableSize.y, 1);
+             vec2 spacing = max(uProfileGainGrid.zw, vec2(1e-8));
+-            vec2 globalUv = uGlobalUvOrigin + vTexCoord * uGlobalUvScale;
+             vec2 position = (globalUv - uProfileGainGrid.xy) / spacing;
+             position = clamp(position, vec2(0.0), vec2(float(mapH - 1), float(mapV - 1)));
+             int x0 = int(floor(position.x));
+@@ -69,10 +69,39 @@ internal object DngProfileGainTableRenderShader {
+             return max(mix(mix(gain00, gain10, tx), mix(gain01, gain11, tx), ty), 0.0);
+         }
+ 
++        float profileGainTableGainAtInput(float normalizedInput) {
++            return profileGainTableGainAtUv27058(normalizedInput,
++                uGlobalUvOrigin + vTexCoord * uGlobalUvScale);
++        }
++
++        // C Photo SDR only. The existing per-cell monotonic table does not prevent
++        // a different spatial gain from reversing the order of adjacent bright pixels.
++        // Use the measured lower-luminance neighbour's original mapped luminance as
++        // a scalar lower bound. Never change chromaticity, blur RGB or modify the HDR
++        // coordinate extension. Texture coordinates also work for windowed rendering.
+         vec3 applyProfileGainTableMap(vec3 profileRgb) {
+             if (uProfileGainEnabled == 0) return profileRgb;
+             float gain = profileGainTableGainAtInput(profileGainTableInput(profileRgb));
+-            return profileRgb * gain;
++            if (uPgtmEdgeGuard27058 == 0) return profileRgb * gain;
++            const vec3 profileLuma27058 = vec3(0.2880402, 0.7118741, 0.0000857);
++            float centerY = dot(profileRgb, profileLuma27058);
++            if (!(centerY > 1e-8 && centerY * uProfileExposureLinearGain > 0.025))
++                return profileRgb * gain;
++            ivec2 inputSize27058 = textureSize(uInputTexture, 0);
++            ivec2 hi = inputSize27058 - ivec2(1);
++            ivec2 p = clamp(ivec2(vTexCoord * vec2(inputSize27058)), ivec2(0), hi);
++            float targetY = centerY * gain;
++            for (int j = -4; j <= 4; ++j) for (int i = -4; i <= 4; ++i) {
++                if (i*i + j*j > 16 || (i == 0 && j == 0)) continue;
++                ivec2 q = clamp(p + ivec2(i,j), ivec2(0), hi);
++                vec3 other = texelFetch(uInputTexture, q, 0).rgb;
++                float otherY = dot(other, profileLuma27058);
++                if (!(otherY > 0.0 && otherY < centerY * 0.95 && otherY >= centerY * 0.25)) continue;
++                vec2 quv = uGlobalUvOrigin + (vec2(q) + 0.5) / vec2(inputSize27058) * uGlobalUvScale;
++                float lowerY = otherY * profileGainTableGainAtUv27058(profileGainTableInput(other), quv);
++                targetY = max(targetY, lowerY);
++            }
++            return profileRgb * (targetY / centerY);
+         }
+ 
+         vec3 applyProfileGainTableMapWithLinearHighlights(
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
+index 31e8c58947f8fb709833dc30ef85bbe0a0a15f64..819c0d169deda9f9b805519af603253d030a50ad 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27024StageDump.kt
+@@ -35,6 +35,9 @@ internal class Iris27024StageDump private constructor(
+     private val manifest=ArrayList<String>()
+     private var bytes=0L
+     private var replayRawBytes27036=0L
++    // Separate witness allowance: expanding the RAW group must not consume the
++    // original PGTM, GPU graph or final-render diagnostic reservations.
++    private var rawWitnessBytes27058=0L
+     private var sequence=0
+     private var finalReplayBytes27037=0L
+     private var graphSerial27037=0
+@@ -149,20 +152,39 @@ internal class Iris27024StageDump private constructor(
+             }
+         }
+     }
+-    /** Capture the exact selected RAW reference and auxiliary inputs before any consumer closes them.
+-     * Full RAW replay data is opt-in only, bounded separately from the existing stage budget.
+-     * A complete group is requested only if it fits; actual write failures are marked explicitly. */
++    /** Preserve the reference and up to five temporally distributed NORMAL RAWs,
++     * plus every SHORT/LONG delivered to the merger, before fusion can reject or
++     * close them. Same archive and lossless ZIP DEFLATE publication. */
+     fun selectedRaw27036(frames:List<RawStackFrame>,bounds:Rect,white:Int){
+         try {
+             val ref=frames.first();require(ref.role==RawBurstFrameRole.NORMAL)
+-            val short=frames.filter{it.role==RawBurstFrameRole.HIGHLIGHT_SHORT||it.role==RawBurstFrameRole.HDR_SHORT}.minByOrNull{it.exposureProduct}
+-            val long=frames.filter{it.role==RawBurstFrameRole.SHADOW_LONG||it.role==RawBurstFrameRole.HDR_LONG}.maxByOrNull{it.exposureProduct}
+-            val selected=listOfNotNull(ref,short,long)
++            val normals=frames.filter{it.role==RawBurstFrameRole.NORMAL}.sortedBy{it.sensorTimestampNs}
++            val shorts=frames.filter{it.role==RawBurstFrameRole.HIGHLIGHT_SHORT||it.role==RawBurstFrameRole.HDR_SHORT}
++            val longs=frames.filter{it.role==RawBurstFrameRole.SHADOW_LONG||it.role==RawBurstFrameRole.HDR_LONG}
++            val short=shorts.minByOrNull{it.exposureProduct}
++            val long=longs.maxByOrNull{it.exposureProduct}
++            // Keep the actual reference; include first/last where available, then
++            // fill the largest temporal gaps deterministically in acquisition order.
++            val indices=linkedSetOf(normals.indexOf(ref))
++            require(indices.first()>=0)
++            if(normals.size>1){indices.add(0);indices.add(normals.lastIndex)}
++            while(indices.size<minOf(5,normals.size)){
++                val next=normals.indices.filter{it !in indices}.maxByOrNull { index ->
++                    indices.minOf { kotlin.math.abs(index-it) }
++                } ?: break
++                indices.add(next)
++            }
++            // Retain the historical reference/strongest SHORT/strongest LONG order
++            // for existing replay tools; remaining witnesses follow acquisition time.
++            val original=listOfNotNull(ref,short,long)
++            val remaining=(indices.sorted().map{normals[it]}+shorts+longs).filter{it !in original}.sortedBy{it.sensorTimestampNs}
++            val selected=original+remaining
+             require(bounds.left>=0&&bounds.top>=0&&bounds.width()>=2&&bounds.height()>=2)
+-            text("selected_reference27036","frame=${ref.frameNumber} timestamp=${ref.sensorTimestampNs} sourceBounds=${bounds.left},${bounds.top},${bounds.width()},${bounds.height()} exportedFrames=${selected.size} inputFrames=${frames.size} short=${short?.frameNumber} long=${long?.frameNumber}; smallest SHORT and largest LONG exposureProduct; delivered not necessarily accepted")
++            text("selected_reference27036","frame=${ref.frameNumber} timestamp=${ref.sensorTimestampNs} sourceBounds=${bounds.left},${bounds.top},${bounds.width()},${bounds.height()} exportedFrames=${selected.size} inputFrames=${frames.size} short=${short?.frameNumber} long=${long?.frameNumber}; NORMAL witnesses=${indices.size}/${normals.size} SHORT=${shorts.size} LONG=${longs.size}; delivered not necessarily accepted; raw compression=lossless ZIP DEFLATE level 6")
+             val total=selected.sumOf{it.image.width.toLong()*it.image.height*2}
+-            val full=total<=maxReplayBytes27038-FINAL_REPLAY_RESERVE27037-replayRawBytes27036&&dir.usableSpace>=total+MAX_BYTES+RESERVE_BYTES
++            val full=total<=MAX_RAW_WITNESS_BYTES27058-rawWitnessBytes27058&&dir.usableSpace>=total+MAX_BYTES+maxReplayBytes27038+RESERVE_BYTES
+             var complete=full
++            if(!full)manifest.add("SKIPPED\tselected_raw27058\tfull witness group exceeds available diagnostic scratch space: bytes=$total")
+             for((i,f) in selected.withIndex()){
+                 val image=f.image;val p=image.planes.single();val b=p.buffer.duplicate().order(ByteOrder.nativeOrder());val start=b.position()
+                 val w=image.width;val h=image.height;val rowBytes=Math.multiplyExact(w,2)
+@@ -170,33 +192,33 @@ internal class Iris27024StageDump private constructor(
+                 if(bounds.right>w||bounds.bottom>h||p.pixelStride!=2||p.rowStride<rowBytes||p.rowStride.toLong()*(h-1)+rowBytes>b.remaining().toLong()){
+                     complete=false;manifest.add("SKIPPED\t$name\tunsupported RAW plane geometry");continue
+                 }
+-                val layout="role=${f.role} timestamp=${f.sensorTimestampNs} ssNs=${f.exposureTimeNs} iso=${f.sensitivityIso} exposureProduct=${f.exposureProduct} sourceBounds=${bounds.left},${bounds.top},${bounds.width()},${bounds.height()} black=${f.dynamicBlackLevelByCfaPosition?.contentToString()} noise=${f.channelNoiseProfile?.contentToString()} sourceRowStride=${p.rowStride}"
+-                if(p.rowStride==rowBytes&&b.remaining().toLong()==w.toLong()*h*2){
++                val layout="role=${f.role} timestamp=${f.sensorTimestampNs} ssNs=${f.exposureTimeNs} iso=${f.sensitivityIso} exposureProduct=${f.exposureProduct} sourceBounds=${bounds.left},${bounds.top},${bounds.width()},${bounds.height()} black=${f.dynamicBlackLevelByCfaPosition?.contentToString()} noise=${f.channelNoiseProfile?.contentToString()} sourceRowStride=${p.rowStride} desiredExposureProduct=${f.desiredExposureProduct} focus=${f.focusDistanceDiopters} lensState=${f.lensState} rollingShutterNs=${f.rollingShutterSkewNs} preAlignment=${f.preAlignmentToReference}"
++                if(i<original.size&&p.rowStride==rowBytes&&b.remaining().toLong()==w.toLong()*h*2){
+                     if(i==0)referenceRegions(b,w,h,white,bounds.left,bounds.top,bounds.width(),bounds.height())
+                     rawRegions(name,b,w,h,layout,bounds.left,bounds.top,bounds.width(),bounds.height())
+                 }
+                 if(full){
+-                    val before=replayRawBytes27036
+-                    stage("${name}_full",w.toLong()*h*2,"RAW16 native packed full=${w}x$h $layout",replayRaw27036=true){out->
++                    val before=rawWitnessBytes27058
++                    stage("${name}_full",w.toLong()*h*2,"RAW16 native packed full=${w}x$h $layout",rawWitness27058=true){out->
+                         val row=ByteArray(rowBytes)
+                         for(y in 0 until h){b.position(start+y*p.rowStride);b.get(row);out.write(row)}
+                     }
+-                    if(replayRawBytes27036-before!=w.toLong()*h*2)complete=false
++                    if(rawWitnessBytes27058-before!=w.toLong()*h*2)complete=false
+                 }
+             }
+-            text("selected_raw_replay_status27036","fullRawGroupComplete=${complete&&short!=null&&long!=null} allAvailableExported=$complete frames=${selected.size} missingShort=${short==null} missingLong=${long==null} totalBytes=$total capBytes=${maxReplayBytes27038-FINAL_REPLAY_RESERVE27037}; not the complete temporal burst")
++            text("selected_raw_replay_status27036","fullRawGroupComplete=${complete&&short!=null&&long!=null} allAvailableExported=$complete frames=${selected.size} normal=${indices.size}/${normals.size} short=${shorts.size} long=${longs.size} missingShort=${short==null} missingLong=${long==null} totalBytes=$total writtenBytes=$rawWitnessBytes27058 capBytes=$MAX_RAW_WITNESS_BYTES27058; selected NORMAL subset, all delivered auxiliary RAWs including fusion rejects; not the complete temporal burst")
+         }catch(e:Exception){manifest.add("SKIPPED\tselected_raw27036\t${e.message}")}
+         catch(e:OutOfMemoryError){manifest.add("SKIPPED\tselected_raw27036\tmemory limit")}
+     }
+     fun coroutineContext():CoroutineContext = active.asContextElement(this)+DngCaptureDiagnostics.context(dir.name)
+-    private fun stage(name:String, size:Long, layout:String, replayRaw27036:Boolean=false, finalReplay27037:Boolean=false, writer:(OutputStream)->Unit) {
++    private fun stage(name:String, size:Long, layout:String, replayRaw27036:Boolean=false, finalReplay27037:Boolean=false, rawWitness27058:Boolean=false, writer:(OutputStream)->Unit) {
+         val filename="%04d_%s.bin".format(java.util.Locale.ROOT,++sequence,name.replace(Regex("[^A-Za-z0-9_.-]"),"_"))
+         val file=File(dir,filename)
+         try {
+-            check(size>=0 && (if(finalReplay27037)finalReplayBytes27037+size<=FINAL_REPLAY_RESERVE27037 else if(replayRaw27036)replayRawBytes27036+size<=maxReplayBytes27038-FINAL_REPLAY_RESERVE27037 else bytes+size<=MAX_BYTES-(if(layout=="UTF-8"||name=="capture_log")0L else 1024L*1024)) && dir.usableSpace>=size+RESERVE_BYTES) { "scratch limit" }
++            check(size>=0 && (if(rawWitness27058)rawWitnessBytes27058+size<=MAX_RAW_WITNESS_BYTES27058 else if(finalReplay27037)finalReplayBytes27037+size<=FINAL_REPLAY_RESERVE27037 else if(replayRaw27036)replayRawBytes27036+size<=maxReplayBytes27038-FINAL_REPLAY_RESERVE27037 else bytes+size<=MAX_BYTES-(if(layout=="UTF-8"||name=="capture_log")0L else 1024L*1024)) && dir.usableSpace>=size+RESERVE_BYTES) { "scratch limit" }
+             file.outputStream().buffered(256*1024).use(writer)
+             check(file.length()==size) { "incomplete stage" }
+-            if(finalReplay27037)finalReplayBytes27037+=size else if(replayRaw27036)replayRawBytes27036+=size else bytes+=size;manifest.add("$filename	$size	$layout")
++            if(rawWitness27058)rawWitnessBytes27058+=size else if(finalReplay27037)finalReplayBytes27037+=size else if(replayRaw27036)replayRawBytes27036+=size else bytes+=size;manifest.add("$filename	$size	$layout")
+         }catch(e:Exception){file.delete();manifest.add("SKIPPED	$name	${e.message}")}
+         catch(e:OutOfMemoryError){file.delete();manifest.add("SKIPPED	$name	memory limit")}
+     }
+@@ -386,7 +408,7 @@ internal class Iris27024StageDump private constructor(
+             val outcome27039=if(failure27039==null) "JPEG_PUBLISHED" else "CAPTURE_FAILED"
+             val reason27039=failure27039?.replace('\n',' ')?.replace('\r',' ')?.take(8192) ?: "none"
+             buffer("capture_log",ByteBuffer.wrap(DngCaptureDiagnostics.makerNote(extraFacts = emptyMap())),"Photon capture log")
+-            File(dir,"manifest.txt").writeText("schema=27037-wip-v1\nmode=${if(fullReplay27038) "full" else "compact"}\nresult=$outcome27039\nfailure=$reason27039\nthree original RAW16 witnesses when delivered; compact: matched native lossless ROIs, full: native GPU rasters/graphs subject to scratch cap; PGTM and metadata; not complete temporal burst; missing stages explicitly marked\nentries: filename,bytes,layout\n"+manifest.joinToString("\n"))
++            File(dir,"manifest.txt").writeText("schema=27037-wip-v1\nmode=${if(fullReplay27038) "full" else "compact"}\nresult=$outcome27039\nfailure=$reason27039\nup to five evenly distributed NORMAL RAW16 witnesses including reference, all delivered SHORT/LONG RAW16 witnesses, lossless ZIP DEFLATE level 6; compact: matched native lossless ROIs, full: native GPU rasters/graphs subject to scratch cap; PGTM and metadata; not complete temporal burst; missing stages explicitly marked\nentries: filename,bytes,layout\n"+manifest.joinToString("\n"))
+             // Commit only terminal captures: either verified JPEG publication or explicitly failed processing.
+             // The service can recover this marker after a process restart.
+             val marker=File(dir,".ready.tmp")
+@@ -406,6 +428,7 @@ internal class Iris27024StageDump private constructor(
+     companion object{
+         const val KEY="pref_iris_27024_intermediate_dump"
+         private const val FULL_KEY27038="pref_iris_27038_full_replay"
++        private const val MAX_RAW_WITNESS_BYTES27058=1536L*1024*1024
+         private const val MAX_BYTES=44L*1024*1024
+         private const val FINAL_REPLAY_RESERVE27037=24L*1024*1024
+         internal const val RESERVE_BYTES=512L*1024*1024
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt
+index dede7b9d3c63a279a73febdcc5e988db4d66699e..e82ec08f2b2763a45c5e95b0e3b7defc93bf2e00 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/Iris27030DiagnosticArchiveService.kt
+@@ -145,7 +145,10 @@ class Iris27030DiagnosticArchiveService : Service() {
+                 ZipOutputStream(DigestOutputStream(counter,digest).buffered(256*1024)).use{zip->
+                     zip.setLevel(1)
+                     for(f in files){
+-                        checkpoint();zip.putNextEntry(ZipEntry(f.name))
++                        checkpoint()
++                        val fullRawWitness27058 = f.name.contains("_selected_raw_") && f.name.endsWith("_full.bin")
++                        zip.setLevel(if(fullRawWitness27058)6 else 1)
++                        zip.putNextEntry(ZipEntry(f.name))
+                         f.inputStream().use{input->while(true){checkpoint();val n=input.read(chunk);if(n<0)break;zip.write(chunk,0,n);done+=n}}
+                         zip.closeEntry()
+                     }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+index 7c20a64082eac5bd34f9b12d6218f1abbac32413..c5bb97645c917abf698ed1c2c4e98b41c3a5e2d7 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawDemosaicProcessor.kt
+@@ -6918,6 +6918,8 @@ class RawDemosaicProcessor {
+                 dcpRenderPlan = dcpRenderPlan,
+                 applyDcpHueSatMap = applyDcpHueSatMap,
+                 bindProfileGainTable = { program ->
++                    GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uPgtmEdgeGuard27058"),
++                        if (metadata?.sdrPgtmGuard27028 == true && applyProfileGainTableMap) 1 else 0)
+                     if (metadata != null) {
+                         bindProfileGainTableMap(
+                             program = program,
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawGlesProgram.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawGlesProgram.kt
+index 48d64a13ad52193acb9807090f0c0697867f3499..9a5be3b23e2db94abed1d79396f7ecfe6ecc18e4 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawGlesProgram.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/raw/RawGlesProgram.kt
+@@ -95,7 +95,12 @@ internal object RawGlesProgram {
+     private fun compileShader(type: Int, source: String, name: String): Int {
+         val startedAt = System.currentTimeMillis()
+         val shader = GLES30.glCreateShader(type)
+-        GLES30.glShaderSource(shader, source)
++        // Strict Mali drivers require #version on the first physical source line.
++        // Some Google LTM raw string literals begin with a newline. Remove only
++        // leading whitespace; keep all directives, GLSL expressions and body bytes.
++        val trimmedSource = source.trimStart()
++        val driverSource = if (trimmedSource.startsWith("#version")) trimmedSource else source
++        GLES30.glShaderSource(shader, driverSource)
+         GLES30.glCompileShader(shader)
+ 
+         val compiled = IntArray(1)
+diff --git a/app/version.properties b/app/version.properties
+index f50ab1149eb6c19ba8138004e8482a4ebac3e5fe..71aedd806bf5356e4991525a5b783387df49478d 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727057
+-VERSION_BUILD=27057
++VERSION_NAME=0.9727058
++VERSION_BUILD=27058
