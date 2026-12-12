@@ -1,0 +1,1 @@
+27059 controlled device trial. Upload Stage 1 to repo root, Stage 2 workflow to .github/workflows, Stage 3 trigger to repo root. Exact successful 27058 Actions authority and build mechanics. C Photo motion safeguards and AWB request consistency, GPU resource fixes. Foliage on hold. Controlled replay is not real-burst or device IQ proof. Full Android compilation pending.
