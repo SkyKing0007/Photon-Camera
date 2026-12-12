@@ -1,0 +1,3 @@
+# Photon 27062 controlled device trial
+Base: successful 27061 Actions 49009352449; artifact 16632158556; SHA-256 e8db77b33352221e46ddd76656bc7aea540444b5af6904155516a051b74c8bfe.
+Upload stages 1, 2, 3 in order. 12 modified, 1 added, 2747 protected. No RAW replay (waived). Integrated 27062 snapshot, contiguous NORMAL acquisition, preliminary donor selection, adaptive exposure planning and separate SHORT/LONG qualification. Existing rendering and motion shaders protected. Physical preview cadence, effective stack recovery and IQ require device validation. Android assembly by unchanged Actions procedure. Not claimed exact ArkCam behavioral equivalence.

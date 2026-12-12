@@ -1,0 +1,897 @@
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/Iris26972CCamera2ShutterSession.kt b/app/src/main/java/com/hinnka/mycamera/processor/Iris26972CCamera2ShutterSession.kt
+index a3981d813ef88a89c4323fb73ab2394e464d49d8..c6d12214cbee776c940bf375103601716b1b8020 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/Iris26972CCamera2ShutterSession.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/Iris26972CCamera2ShutterSession.kt
+@@ -115,6 +115,7 @@ class Iris26972CCamera2ShutterSession @JvmOverloads constructor(
+     private var auxiliarySequenceEnded27020=false
+     private var auxiliaryDrainExpired27020=false
+     private var hdrReferenceSequenceEnded27047=false
++    private var normalSealed27062=false
+     private var auxiliaryRawActive27047=false
+     private var resumeNormals27047:Runnable?=null
+     private val snapshotReference27061:Long = if(hdrSnapshot27061)preShutterTotals.lastOrNull()?.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L else 0L
+@@ -379,6 +380,7 @@ class Iris26972CCamera2ShutterSession @JvmOverloads constructor(
+             maybeFinishAuxiliary27020()
+             return
+         }
++        if(normalSealed27062){image.close();return}
+         val timestamp = try { image.timestamp } catch (error: Throwable) {
+             try { image.close() } catch (_: Throwable) { }
+             fail("RAW_SENSOR timestamp unavailable: ${error.message}")
+@@ -475,6 +477,17 @@ class Iris26972CCamera2ShutterSession @JvmOverloads constructor(
+         hdrReferenceSequenceEnded27047=true
+         maybeProcess()
+     }
++    // No NORMAL requests remain after sequence acknowledgement. A result-only
++    // ticket can be discarded after the bounded drain, never the pinned RAW.
++    @Synchronized
++    fun onNormalDrainDeadline27062(){
++        if(state!=State.COLLECTING||cancelled||!hdrReferenceSequenceEnded27047||auxiliaryDecided27020)return
++        val actual=spool?.sealHdrNormal27062()
++        if(actual==null){fail("HDR NORMAL drain: pinned physical RAW unavailable");return}
++        shutter=actual
++        Log.i(traceTag,"IRIS_27062_NORMAL_DRAIN_SEALED paired=${actual.frameCount} target=$frameCount")
++        maybeProcess()
++    }
+     @Synchronized
+     fun auxiliaryReferenceFocus27022():Float=auxiliary27020?.referenceFocus27022() ?: Float.NaN
+ 
+@@ -507,8 +520,7 @@ class Iris26972CCamera2ShutterSession @JvmOverloads constructor(
+         if(!auxiliaryDrainExpired27020&&aux!=null&&!aux.allResolved())return
+         aux?.seal()
+         auxiliaryRawActive27047=false
+-        // The NORMAL ticket join remains live. Late auxiliary RAW cannot
+-        // satisfy a subsequent NORMAL start timestamp.
++        // NORMAL collection is sealed; late images cannot reopen that epoch.
+         try { checkNotNull(resumeNormals27047).run() }
+         catch(error:Throwable){fail("HDR NORMAL continuation dispatch: ${error.message}")}
+     }
+@@ -533,10 +545,13 @@ class Iris26972CCamera2ShutterSession @JvmOverloads constructor(
+     private fun maybeProcess() {
+         if (!activated || state != State.COLLECTING || cancelled) return
+         val active = spool ?: return
+-        // Run once, after the exact pilot result/RAW and its HAL sequence ack.
+-        // No late auxiliary-after-all-NORMAL owner survives on this route.
++        // Run once after the contiguous NORMAL epoch is acknowledged and paired.
+         if(resumeNormals27047!=null&&!auxiliaryDecided27020){
+             if(!hdrReferenceSequenceEnded27047||!active.hasFreshHdrReference27047())return
++            val actual=active.sealHdrNormal27062() ?: return
++            shutter=actual
++            normalSealed27062=true
++            closeRawTickets()
+             auxiliaryDecided27020=true
+             auxiliaryRawActive27047=true
+             try { auxiliary27020=active.createAuxiliary27020(rawMemoryBudget,pendingRawLimit,hdrSnapshot27061) }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/Iris26972CPhysicalRawSpool.kt b/app/src/main/java/com/hinnka/mycamera/processor/Iris26972CPhysicalRawSpool.kt
+index 6bf1d4a7fa56654e26d3f86ce548ea98662455b2..99fe8ad3f8d2ba82c5b045a9b6c0586089e197c7 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/Iris26972CPhysicalRawSpool.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/Iris26972CPhysicalRawSpool.kt
+@@ -319,9 +319,19 @@ internal class Iris26972CPhysicalRawSpool private constructor(
+         return block(burst,color,lens,exif)
+     }
+ 
+-    /** One fresh physical NORMAL pair is the immutable HDR reference.
+-     * Reserve the independent auxiliary lease before the remaining NORMALs.
+-     * No later normal may replace this reference. */
++    /** Only invoked after NORMAL sequence acknowledgement. Preserve the pinned
++     * reference and seal the existing paired subset, not an inferred RAW. */
++    @Synchronized
++    internal fun sealHdrNormal27062(): Iris26972CContract.Plan? {
++        if(closed || processedOnce || poisoned || shutter.night ||
++            !raws.containsKey(shutter.referenceTimestampNs) ||
++            !results.containsKey(shutter.referenceTimestampNs) ||
++            !results.keys.containsAll(raws.keys))return null
++        hdrSnapshot27061=true
++        return sealAvailablePhysicalBurst(requireAllAccepted=false)
++    }
++
++    /** Reserve the auxiliary lease only after NORMAL collection has sealed. */
+     @Synchronized
+     internal fun hasFreshHdrReference27047():Boolean = !closed && !processedOnce && !poisoned &&
+         !shutter.night && raws.isNotEmpty() && raws.keys==results.keys &&
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/Iris27020CAuxiliaryRawSpool.kt b/app/src/main/java/com/hinnka/mycamera/processor/Iris27020CAuxiliaryRawSpool.kt
+index 52da8f37f26e88c8dbd9ac7a447ab69f379ef62f..20310fc333501052f5ada51102b4fee4d1c0ac71 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/Iris27020CAuxiliaryRawSpool.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/Iris27020CAuxiliaryRawSpool.kt
+@@ -66,7 +66,7 @@ internal class Iris27020CAuxiliaryRawSpool private constructor(
+             val focusMatches=(!reference.focusDistanceDiopters.isFinite()&&!m.focusDistanceDiopters.isFinite())||
+                 (reference.focusDistanceDiopters.isFinite()&&m.focusDistanceDiopters.isFinite()&&kotlin.math.abs(reference.focusDistanceDiopters-m.focusDistanceDiopters)<=.05f)
+             val benefitQuads27022=if(request.role==Policy.Role.SHADOW_GAIN)
+-                Policy.beneficialShadowQuads(noise(reference),noise(m),sceneEvidence27022) else -1
++                Policy.beneficialShadowQuads27062(noise(reference),noise(m),sceneEvidence27022,m.exposureProduct/reference.exposureProduct) else -1
+             val reason=when {
+                 !cropMatches -> "crop"
+                 !zoomMatches -> "zoom"
+@@ -142,10 +142,20 @@ internal class Iris27020CAuxiliaryRawSpool private constructor(
+             val phase=when(reference.cfaPattern){0->intArrayOf(0,1,2,3);1->intArrayOf(1,0,3,2);2->intArrayOf(2,3,0,1);else->intArrayOf(3,2,1,0)}
+             val black=reference.copyCanonicalBlackForAudit()
+             val evidence=Policy.measure(raw,width*2,0,0,width,height,reference.sensorWhiteLevel,FloatArray(4){black[phase[it]]})
+-            val minSs=manager.getCameraCharacteristics(physicalId).get(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.lower ?: return null
+-            val minIso=manager.getCameraCharacteristics(physicalId).get(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: return null
+-            val plan=Policy.planWithGainProbe(true,true,reference.exposureTimeNs,reference.sensitivityIso,normalCount,minSs,
+-                minIso,reference.maximumAnalogSensitivityIso,slots,evidence,noise(reference))
++            val characteristics=manager.getCameraCharacteristics(physicalId)
++            val ssRange=characteristics.get(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: return null
++            val minIso=characteristics.get(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: return null
++            val flicker=when(referenceResult.get(CaptureResult.STATISTICS_SCENE_FLICKER)) {
++                CaptureResult.STATISTICS_SCENE_FLICKER_50HZ -> 10_000_000L
++                CaptureResult.STATISTICS_SCENE_FLICKER_60HZ -> 8_333_333L
++                else -> when(referenceResult.get(CaptureResult.CONTROL_AE_ANTIBANDING_MODE)) {
++                    CaptureResult.CONTROL_AE_ANTIBANDING_MODE_50HZ -> 10_000_000L
++                    CaptureResult.CONTROL_AE_ANTIBANDING_MODE_60HZ -> 8_333_333L
++                    else -> 0L
++                }
++            }
++            val plan=Policy.planSnapshot27062(reference.exposureTimeNs,reference.sensitivityIso,normalCount,ssRange.lower,ssRange.upper,
++                minIso,reference.maximumAnalogSensitivityIso,slots,flicker,evidence,noise(reference))
+             if(plan.auxiliary.isEmpty())return null
+             val reserved=perFrame*plan.auxiliary.size
+             Iris26989CRawMemory.reserve(reserved,budget)
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975COriginalRawBurst.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975COriginalRawBurst.kt
+index e9dbaa9a3669456b2c3ad5f6d3d49d9b0ecbb0ae..3bc232a34ebd45fb70866da4cc6cdf50663a4b9f 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975COriginalRawBurst.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975COriginalRawBurst.kt
+@@ -125,7 +125,7 @@ internal class Iris26975COriginalRawBurst private constructor(
+                 "C donor auxiliary sensor/geometry/duplicate/Camera2 identity mismatch: role=${frame.auxiliaryRole27020} frame=${meta.frameNumber} timestamp=${meta.sensorTimestampNs}"
+             }
+             require(meta.exposureProduct.isFinite() && meta.exposureProduct>0.0 &&
+-                Iris27020CAuxiliaryPolicy.physicalRoleMatches27041(ref.metadata.exposureTimeNs,
++                Iris27020CAuxiliaryPolicy.physicalRoleMatches27062(ref.metadata.exposureTimeNs,
+                     ref.metadata.sensitivityIso,frame.auxiliaryRole27020,meta.exposureTimeNs,meta.sensitivityIso)) {
+                 "C donor auxiliary physical exposure mismatch role=${frame.auxiliaryRole27020} actualSs=${meta.exposureTimeNs} actualIso=${meta.sensitivityIso}"
+             }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+index 7a8a9bba7464963de939b3d2a677d9319066e117..1bf9ed09073574f8cd3b1b3d7f563595f0fc85e1 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/Iris26975CPinnedDonorProEngine.kt
+@@ -215,7 +215,8 @@ internal object Iris26975CPinnedDonorProEngine : Iris26975COriginalDonorEngine.E
+             } ?: error("Original bjzhou Pro Sabre GPU merge failed")
+             } finally { auxiliaryFrames27020.forEach { it.image.close() } }
+             val merged = checkNotNull(stackResult)
+-            check(merged.mergedFrameCount == frames.size && merged.isNormalizedSensorData &&
++            check((if(burst.hdrSnapshot27061) merged.mergedFrameCount in 1..frames.size
++                else merged.mergedFrameCount == frames.size) && merged.isNormalizedSensorData &&
+                 merged.mgcDenoiseCorrelation?.size == 128 &&
+                 merged.mgcDenoiseReadNoise?.size == 3 &&
+                 merged.mgcDenoiseShotNoise?.size == 3) {
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawBaseFrameSelector.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawBaseFrameSelector.kt
+index a6611134466f26da436a6c90be9b3e08d1f90e8f..9eb66b39f3a93e111dc244bc1b2540ed9f504d88 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawBaseFrameSelector.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawBaseFrameSelector.kt
+@@ -30,6 +30,7 @@ internal data class GlesMgcRawBaseFrameSelection(
+     val fastMomentsRawStats: com.hinnka.mycamera.processor.experimentc.original129.raw.RawSceneAERawStats? = null,
+     /** Set instead of [fastMomentsRawStats] on a shared context; the caller must collect it. */
+     val fastMomentsSubmission: GlesFastMomentsSubmission? = null,
++    val rejectedLongIndices27062: Set<Int> = emptySet(),
+ )
+ 
+ /**
+@@ -127,7 +128,38 @@ internal class GlesMgcRawBaseFrameSelector(
+             val frozen=normalIndices.filter { frames[it].shutterReference27061 }
+             require(frozen.size<=1){"multiple shutter reference RAWs"}
+             val selection = if(frozen.isNotEmpty()) {
+-                GlesMgcRawBaseFrameSelection(frozen.single(),normalIndices.toIntArray(),null,emptyMap())
++                val anchor=frozen.single()
++                val sorted=normalIndices.sortedBy { frames[it].sensorTimestampNs }
++                val epoch=com.particlesdevs.photoncamera.processing.experimentc.Iris27062CSnapshotPolicy.anchorEpoch(
++                    sorted.map { frames[it].sensorTimestampNs }.toLongArray(),sorted.indexOf(anchor),frames[anchor].exposureTimeNs)
++                val continuous=sorted.subList(epoch[0],epoch[1])
++                val measurements=if(continuous.size>1)measureFrames(frames,continuous)else emptyMap()
++                val a=measurements[anchor]
++                val candidates=continuous.filter { idx ->
++                    val m=measurements[idx]
++                    idx==anchor || a==null || m==null ||
++                        !com.particlesdevs.photoncamera.processing.experimentc.Iris27062CSnapshotPolicy.severeBlur(
++                            m.sharpnessScore,a.sharpnessScore,m.sqrGradientSum,m.noiseCorrectionTerm,m.sampleCount,
++                            a.sqrGradientSum,a.noiseCorrectionTerm,a.sampleCount)
++                }
++                // Optional pre-registration quality screening. Clipped or inconclusive
++                // donors remain subject to the existing calibrated spatial gate.
++                val longIndices=frames.indices.filter { frames[it].role==RawBurstFrameRole.SHADOW_LONG && frames[it].channelNoiseProfile!=null }
++                val rejectedLong=if(longIndices.isEmpty()) emptySet<Int>() else try {
++                    val lm=measureFrames(frames,listOf(anchor)+longIndices)
++                    val ref=lm[anchor]
++                    longIndices.filter { idx ->
++                        val m=lm[idx]
++                        ref!=null && m!=null && com.particlesdevs.photoncamera.processing.experimentc.Iris27062CSnapshotPolicy.longBlur(
++                            frames[idx].exposureProduct/frames[anchor].exposureProduct,m.sharpnessScore,ref.sharpnessScore,
++                            m.sqrGradientSum,m.noiseCorrectionTerm,m.sampleCount,ref.sqrGradientSum,ref.noiseCorrectionTerm,ref.sampleCount,
++                            m.saturatedPixelsFraction,ref.saturatedPixelsFraction)
++                    }.toSet()
++                } catch(error:RuntimeException) {
++                    PLog.w(TAG,"27062 early LONG quality unavailable; use calibrated gate",error)
++                    emptySet<Int>()
++                }
++                GlesMgcRawBaseFrameSelection(anchor,candidates.toIntArray(),null,measurements,rejectedLongIndices27062=rejectedLong)
+             } else if (normalIndices.size == 1) {
+                 GlesMgcRawBaseFrameSelection(
+                     referenceIndex = normalIndices.single(),
+@@ -143,7 +175,7 @@ internal class GlesMgcRawBaseFrameSelector(
+                     measurements = measurements,
+                 ) ?: return null
+             }
+-            if (normalIndices.size > 1 && frozen.isEmpty()) logSelection(frames, normalIndices, selection)
++            if (normalIndices.size > 1) logSelection(frames, normalIndices, selection)
+             val reference = frames[selection.referenceIndex]
+             if (useCurrentGlContext) {
+                 // The caller keeps this context current through the merge, so the statistics are
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawFusion.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawFusion.kt
+index 196c82bf320ebe8d96f0e917fc96e9c79e0ad478..54ffb67e705d5023350193adea24187a76abb737 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawFusion.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/GlesMgcRawFusion.kt
+@@ -112,13 +112,21 @@ internal class GlesMgcRawFusion(
+         canReuseSpatialReferenceUpload: Boolean,
+     ): RawStackResult? {
+         val selectedBaseIndex = baseFrameSelection.referenceIndex
+-        val referenceFirstFrames = if (selectedBaseIndex == 0) {
+-            frames
+-        } else {
+-            buildList(frames.size) {
+-                add(frames[selectedBaseIndex])
+-                frames.indices.forEach { index ->
+-                    if (index != selectedBaseIndex) add(frames[index])
++        // Only the HDR shutter snapshot route owns preliminary NORMAL donor admission.
++        // Retain the protected anchor and all independently qualified auxiliary inputs.
++        val snapshot=frames[selectedBaseIndex].shutterReference27061
++        val admitted=baseFrameSelection.candidateIndices.toSet()
++        val referenceFirstFrames=buildList(frames.size){
++            add(frames[selectedBaseIndex])
++            frames.indices.forEach { idx ->
++                if(idx!=selectedBaseIndex){
++                    if(snapshot && frames[idx].role==RawBurstFrameRole.NORMAL && idx !in admitted){
++                        PLog.i(TAG,"IRIS_27062_NORMAL_DONOR_REJECT frame=${frames[idx].frameNumber} temporal_or_severe_blur")
++                        frames[idx].image.close()
++                    }else if(snapshot && idx in baseFrameSelection.rejectedLongIndices27062){
++                        PLog.i(TAG,"IRIS_27062_LONG_DONOR_REJECT frame=${frames[idx].frameNumber} measured_early_blur")
++                        frames[idx].image.close()
++                    }else add(frames[idx])
+                 }
+             }
+         }
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+index 1c844640b481a988761579088119defbc1be6537..08bc7d11ef0ae0c61ffb31a503a04399a61306bf 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris26998GlesMgcRawSpatialStacker.kt
+@@ -2485,7 +2485,6 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                 val calibrationProgram27023 = linkProgram(Iris27047SabreHdrShaders.patch47,"27047 physical calibration moments")
+                 val auxProbeProgram = linkProgram(Iris27020SabreAuxiliaryShaders.evidenceProbe,"27020_aux_evidence_probe")
+                 var maxShortRatio = 1f
+-                var shortMotionRejected27059 = false
+                 // Preserve LONG positions and original telemetry indices; for lower bounds,
+                 // later (shorter exposure) qualified donors overwrite only their valid pixels.
+                 val shortOrder27047=optional.withIndex().filter{it.value.role==RawBurstFrameRole.HIGHLIGHT_SHORT}
+@@ -2497,13 +2496,12 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                         val decision="index=$auxIndex role=${frame.role} actualSs=${frame.exposureTimeNs} actualIso=${frame.sensitivityIso} rejected=$reason"
+                         decisions27021.add(decision);PLog.i(SABRE_TAG,"27021 auxiliary $decision")
+                     }
+-                    if(isShort && shortMotionRejected27059){reject27021("SHORT_group_motion27059");continue}
+                     if ((isShort && shortCount27020 >= 2) || (!isShort && gainCount27020 >= 3)) {reject27021("role_limit");continue}
+                     if (frame.image.format != ImageFormat.RAW_SENSOR || sourceBounds.right > frame.image.width ||
+                         sourceBounds.bottom > frame.image.height) {reject27021("raw_geometry");continue}
+                     var ratio = (referenceExposure / validExposureProduct(frame.exposureProduct)).toFloat()
+                     if (!ratio.isFinite() || ratio <= 0f || (isShort && ratio !in 2f..17f) ||
+-                        (!isShort && (ratio >= 1f || frame.exposureTimeNs != frames.first().exposureTimeNs))) {reject27021("exposure_role");continue}
++                        (!isShort && (ratio > 1f/1.5f || ratio < 1f/32f))) {reject27021("exposure_role");continue}
+                     val actual = frame.channelNoiseProfile?.let(RawNoiseModel::fromCamera2NoiseProfile)
+                         ?.takeIf { it.hasValidCamera2Profile } ?: run {reject27021("noise_profile");null}
+                     if(actual==null)continue
+@@ -2555,9 +2553,14 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                             val calibrationMoments27030=readRgba32f(moments,cw*4,ch,"27024 calibration moments")
+                             Iris27024StageDump.current()?.floats("aux_${auxIndex}_calibration_moments",calibrationMoments27030,"float32 LE ${cw*4}x${ch} RGBA")
+                             if(isShort){
+-                                val correction27034=Iris27023RawCalibration.shortExposureCorrection27034(calibrationMoments27030,ratio,
++                                val shortQualification27062=Iris27023RawCalibration.qualifyShort27062(calibrationMoments27030,ratio,
+                                     checkNotNull(refActualNoise).normalizedShotNoiseForShader(cfaPattern),refActualNoise.normalizedReadNoiseForShader(cfaPattern),
+                                     actual.normalizedShotNoiseForShader(cfaPattern),actual.normalizedReadNoiseForShader(cfaPattern),cw)
++                                if(shortQualification27062.state==Iris27023RawCalibration.ShortState27062.CONTRADICTORY ||
++                                    shortQualification27062.state==Iris27023RawCalibration.ShortState27062.INVALID){
++                                    reject27021("SHORT_photometry_${shortQualification27062.state}");continue
++                                }
++                                val correction27034=shortQualification27062.correction
+                                 val metadataRatio27034=ratio
+                                 if(correction27034!=null){
+                                     ratio*=correction27034
+@@ -2571,7 +2574,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                                         flow=registered.flow
+                                     }
+                                 }
+-                                val detail27034="index=$auxIndex SHORT metadataRatio=$metadataRatio27034 calibratedRatio=$ratio qualified=${correction27034!=null}"
++                                val detail27034="index=$auxIndex SHORT metadataRatio=$metadataRatio27034 calibratedRatio=$ratio qualified=${correction27034!=null} photometry27062=${shortQualification27062.state} blocks=${shortQualification27062.blocks}"
+                                 decisions27021.add(detail27034);PLog.i(SABRE_TAG,"27034 $detail27034")
+                             }else{
+                             val qualification=Iris27023RawCalibration.qualify(calibrationMoments27030,ratio,
+@@ -2587,7 +2590,7 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                                 val model=RawNoiseModel.fromCanonicalBayerChannels(FloatArray(4){fit.shot[it]*adjusted[it]},FloatArray(4){fit.read[it]*adjusted[it]*adjusted[it]})
+                                 val metadataRatio27030=ratio
+                                 ratio*=fit.exposureCorrection27030
+-                                if(!ratio.isFinite()||ratio<=0f||ratio>=1f){reject27021("calibration_response_range");continue}
++                                if(!ratio.isFinite()||ratio<1f/32f||ratio>1f/1.2f){reject27021("calibration_response_range");continue}
+                                 val priorBlack27037=calibration.blackLevels
+                                 calibration=calibrationForFrame(frame,ratio,kernelTuning,model,black)
+                                 if(kotlin.math.abs(ratio/metadataRatio27030-1f)>.005f ||
+@@ -2610,13 +2613,9 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                             }
+                         }
+                         if(isShort && registered.coherentMotion27059){
+-                            shortMotionRejected27059=true
+                             reject27021("SHORT_coherent_geometry_motion27059")
+                             continue
+                         }
+-                        val auxNoise=createSabreNoiseLut(refActual,calibration)
+-                        renderSabreGuideAndCovariance(currentExtracted,auxNoise,calibration,currentGuide,currentCovariance,
+-                            extractedWidth,extractedHeight,sabreKernelParameters)
+                         val localW=ceilDiv(extractedWidth,2);val localH=ceilDiv(extractedHeight,2)
+                         var support=0
+                         var sharpnessRamp=0f
+@@ -2670,6 +2669,10 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                             }
+                             decisions27021.add("index=$auxIndex role=${frame.role} observed=${admission.observed} inliers=${admission.inliers} textured=${admission.textured} rawSharpness=${admission.quality} legacyAdmission=${admission.accepted}")
+                         }
++                        // Expensive guide and covariance only for qualified donors.
++                        val auxNoise=createSabreNoiseLut(refActual,calibration)
++                        renderSabreGuideAndCovariance(currentExtracted,auxNoise,calibration,currentGuide,currentCovariance,
++                            extractedWidth,extractedHeight,sabreKernelParameters)
+                         PLog.i(SABRE_TAG,"27041 local fusion index=$auxIndex role=${frame.role} ratio=$ratio")
+                         // One continuous reference highlight scope with physical donor validity.
+                         // Local physical evidence and motion veto remain independent of demand.
+@@ -2704,14 +2707,6 @@ internal class Iris26998GlesMgcRawSpatialStacker(
+                         GlesGpuScheduler.yieldToUiRenderer()
+                     }
+                 }
+-                if(shortMotionRejected27059){
+-                    // Atomically abandon the entire SHORT group before combine,
+-                    // including previously accumulated observed/censored and noise support.
+-                    // LONG remains independently qualified. No local holes in clipped highlights.
+-                    decisions27021.add("SHORT_group_fallback27059 discarded=$shortCount27020 coherent_geometry_motion")
+-                    PLog.i(SABRE_TAG,"27059 SHORT group discarded=$shortCount27020 coherent geometry motion")
+-                    shortCount27020=0;maxShortRatio=1f
+-                }
+                 if(shortCount27020+gainCount27020>0) {
+                     val hasShort=shortCount27020>0
+                     Iris27024StageDump.current()?.let{dump->
+diff --git a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27023RawCalibration.kt b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27023RawCalibration.kt
+index 113d0bb03eb251865f3443e2ddd116d99720095b..2227e3e3013534ed198f80ea67b514107a8d715a 100644
+--- a/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27023RawCalibration.kt
++++ b/app/src/main/java/com/hinnka/mycamera/processor/experimentc/original129/processor/Iris27023RawCalibration.kt
+@@ -355,6 +355,43 @@ internal object Iris27023RawCalibration {
+         if(actual !in 2.0..17.0)return null
+         return common.toFloat()
+     }
++    // An unidentifiable response is not a measured contradiction. Preserve the
++    // previous qualified correction, and only reject a failed fit when many
++    // independent flat blocks demonstrate coherent, incompatible photometry.
++    enum class ShortState27062 { MEASURED, INSUFFICIENT, CONTRADICTORY, INVALID }
++    data class ShortQualification27062(val state:ShortState27062,val correction:Float?,val blocks:Int)
++    fun qualifyShort27062(samples:FloatArray,ratio:Float,refShot:FloatArray,refRead:FloatArray,
++            auxShot:FloatArray,auxRead:FloatArray,gridWidth:Int):ShortQualification27062 {
++        if(!ratio.isFinite()||ratio !in 2f..17f||gridWidth<8||samples.size%(16*gridWidth)!=0||
++            listOf(refShot,refRead,auxShot,auxRead).any{it.size!=4||it.any{v->!v.isFinite()||v<0f}}||
++            refShot.any{it<=0f}||auxShot.any{it<=0f})return ShortQualification27062(ShortState27062.INVALID,null,0)
++        val existing=shortExposureCorrection27034(samples,ratio,refShot,refRead,auxShot,auxRead,gridWidth)
++        if(existing!=null)return ShortQualification27062(ShortState27062.MEASURED,existing,0)
++        val blocks=HashMap<Pair<Int,Int>,MutableList<DoubleArray>>()
++        for(p in 0 until samples.size/16){
++            val response=DoubleArray(4);var valid=true
++            for(c in 0..3){
++                val k=p*16+c*4;val x=samples[k].toDouble();val y=samples[k+1].toDouble();val vr=samples[k+2].toDouble();val va=samples[k+3].toDouble()
++                if(!listOf(x,y,vr,va).all{it.isFinite()}||x !in .02.. .75||y !in .003.. .75||vr<=0||va<=0||
++                    x<8*sqrt(vr/64)||y<8*sqrt(va/64)||vr>4*(refShot[c]*x+refRead[c])||va>4*(auxShot[c]*y+auxRead[c])){valid=false;break}
++                response[c]=x/(ratio*y)
++            }
++            if(valid)blocks.getOrPut(Pair((p%gridWidth)/4,(p/gridWidth)/4)){ArrayList()}.add(response)
++        }
++        val supported=blocks.values.filter{it.size>=3}
++        val count=supported.size
++        if(count<8||supported.sumOf{it.size}<48)return ShortQualification27062(ShortState27062.INSUFFICIENT,null,count)
++        val medians=supported.map{block->DoubleArray(4){c->median(block.map{it[c]})}}
++        val phase=DoubleArray(4){c->median(medians.map{it[c]})}
++        val common=median(phase.toList())
++        // Use disjoint, supported block votes; a single moving tile cannot veto the frame.
++        // Bounds are conservative Iris trial policy, not recovered ArkCam constants.
++        val bad=medians.count{v->val mid=median(v.toList());ratio*mid !in 2.0..17.0 ||
++            mid !in .5..2.0 || v.any{abs(it/mid-1)>.08}}
++        val coherent=phase.indices.all{c->1.4826*median(medians.map{abs(it[c]/phase[c]-1)})<=.035}
++        val contradicted=coherent&&bad*8>=count*7&&(ratio*common !in 2.0..17.0||common !in .5..2.0||phase.any{abs(it/common-1)>.08})
++        return ShortQualification27062(if(contradicted)ShortState27062.CONTRADICTORY else ShortState27062.INSUFFICIENT,null,count)
++    }
+     /** A conservative measured read/shot floor from same-CFA flat patches of the
+      * reference. Use the low variance quantile per half-stop bin; require a
+      * supported fit and a positive lower confidence bound before raising a profile.
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 9f637ee825a5ffe7f46f09e521558a7e240bbdb9..db6925947ff450dc4df06e7855e7791e0e85e212 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -304,6 +304,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      */
+     private final ArrayDeque<Image> mIris26975CZslRingBuffer = new ArrayDeque<>();
+     private final HashMap<Long, TotalCaptureResult> mIris26975CZslResultMap = new HashMap<>();
++    // Bound receipt freshness independently of the asynchronous metering witness.
++    private final HashMap<Long, Long> mIris27062ZslResultArrivalNs = new HashMap<>();
++    // Protected by mZslBufferLock; admission freezes the ring and its metadata together.
++    private boolean mIris27062SnapshotPinned;
+     private volatile boolean mIris26975CZslPreviewSelected = false;
+     // Immutable request ownership is recorded before submission. No hidden Camera2 APIs.
+     private volatile CaptureRequest mIris26975CProvenRawPreviewRequest;
+@@ -539,6 +543,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             if (held != null) held.close();
+         }
+         mIris26975CZslResultMap.clear();
++        mIris27062ZslResultArrivalNs.clear();
+     }
+ 
+     /** Physical result must belong to this exact immutable C preview request. */
+@@ -586,6 +591,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             // bounded provisional leases below until their own result or eviction.
+             if (invalid) {
+                 it.remove(); image.close(); mIris26975CZslResultMap.remove(ts);
++                mIris27062ZslResultArrivalNs.remove(ts);
+             }
+         }
+         final int count=Math.max(2,Math.min(30,PhotonCamera.getSettings().frameCount));
+@@ -600,13 +606,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         // Keep at most N proved RAWs plus one provisional lease (two HAL slots free).
+         for(int i=0;i<matched.size()-target;i++) {
+             Image old=matched.get(i); mIris26975CZslRingBuffer.remove(old);
+-            mIris26975CZslResultMap.remove(old.getTimestamp()); old.close();
++            mIris26975CZslResultMap.remove(old.getTimestamp());
++            mIris27062ZslResultArrivalNs.remove(old.getTimestamp()); old.close();
+         }
+         int pendingLimit=Math.max(0,Math.min(reader.getMaxImages()-2-Math.min(matched.size(),target),
+                 Math.max(1,target-Math.min(matched.size(),target)+1)));
+         for(int i=0;i<pending.size()-pendingLimit;i++) {
+             Image old=pending.get(i); mIris26975CZslRingBuffer.remove(old);
+-            mIris26975CZslResultMap.remove(old.getTimestamp()); old.close();
++            mIris26975CZslResultMap.remove(old.getTimestamp());
++            mIris27062ZslResultArrivalNs.remove(old.getTimestamp()); old.close();
+         }
+         if(newest!=null) {
+             mIris26548FirstZslRaw=true;
+@@ -1536,10 +1544,14 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                                 mImageReaderRaw != null && request == mIris26975CProvenRawPreviewRequest &&
+                                 session == mIris26975CProvenRawPreviewSession &&
+                                 mImageReaderRaw == mIris26975CProvenRawPreviewReader) {
+-                            mIris26975CZslResultMap.put(sensorTimestamp, result);
+-                            while (mIris26975CZslResultMap.size() > MAX_ZSL_RESULT_METADATA) {
+-                                Long oldest = Collections.min(mIris26975CZslResultMap.keySet());
+-                                mIris26975CZslResultMap.remove(oldest);
++                            if (!mIris27062SnapshotPinned) {
++                                mIris26975CZslResultMap.put(sensorTimestamp, result);
++                                mIris27062ZslResultArrivalNs.put(sensorTimestamp, android.os.SystemClock.elapsedRealtimeNanos());
++                                while (mIris26975CZslResultMap.size() > MAX_ZSL_RESULT_METADATA) {
++                                    Long oldest = Collections.min(mIris26975CZslResultMap.keySet());
++                                    mIris26975CZslResultMap.remove(oldest);
++                                    mIris27062ZslResultArrivalNs.remove(oldest);
++                                }
+                             }
+                             if(!mIris26976CCaptureAdmission || mIris26980CWaitingForLock)
+                                 cPaired=iris26976CTrimOwnRingLocked(mImageReaderRaw);
+@@ -2200,6 +2212,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                 if (mIris26977CPendingPreview != null && !mIris26977CPendingPreview.isTransferred()) mIris26977CPendingPreview.close();
+                 mIris26977CPendingPreview = null;
+                 mIris26976CCaptureAdmission=false;
++                mIris27062SnapshotPinned=false;
+                 mIris26980CWaitingForLock=false;
+                 mIris26976CLockedPreviewRequest=null;
+                 mIris26979CTouchUpdate=false;
+@@ -13155,10 +13168,43 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+         return null;
+     }
+ 
++    /** Must run under mZslBufferLock at admission. A RAW/result pair belongs
++     * to the active physical preview; a separate AE witness is not its owner.
++     * Receipt freshness is bounded and sensor-clock age is additionally checked
++     * when the device exposes the REALTIME timestamp source. */
++    private TotalCaptureResult iris27062CFreezeSnapshotWitnessLocked(long nowNs) {
++        if (mCaptureSession==null || mImageReaderRaw==null || !mIris26975CZslPreviewSelected ||
++                mIris26975CProvenRawPreviewSession!=mCaptureSession ||
++                mIris26975CProvenRawPreviewReader!=mImageReaderRaw ||
++                mIris26975CProvenRawPreviewRequest==null) return null;
++        final boolean realtime = mCameraCharacteristics!=null &&
++                Integer.valueOf(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME).equals(
++                        mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE));
++        TotalCaptureResult best=null;
++        long bestTs=0L;
++        for (Image image:mIris26975CZslRingBuffer) {
++            final long ts=image.getTimestamp();
++            final TotalCaptureResult total=mIris26975CZslResultMap.get(ts);
++            final CaptureResult physical=iris26976CPhysicalPreview(total);
++            final Long arrival=mIris27062ZslResultArrivalNs.get(ts);
++            if (ts<=bestTs || physical==null || arrival==null || total.getRequest()!=mIris26975CProvenRawPreviewRequest ||
++                    !java.util.Objects.equals(physical.get(CaptureResult.SENSOR_TIMESTAMP),ts) ||
++                    !com.particlesdevs.photoncamera.processing.experimentc.Iris26975COffModePolicy.acceptZslRequest(
++                            total.getRequest().get(CaptureRequest.NOISE_REDUCTION_MODE),total.getRequest().get(CaptureRequest.EDGE_MODE))) continue;
++            final Long duration=physical.get(CaptureResult.SENSOR_FRAME_DURATION);
++            final long limit=com.particlesdevs.photoncamera.processing.experimentc.Iris27062CSnapshotPolicy.freshnessNs(duration==null?0L:duration);
++            if (!com.particlesdevs.photoncamera.processing.experimentc.Iris27062CSnapshotPolicy.fresh(nowNs,arrival,ts,realtime,limit)) continue;
++            best=total; bestTs=ts;
++        }
++        if(best!=null)Log.i(TAG,"IRIS_27062_ZSL_PAIRED_REFERENCE ts="+bestTs+" ring="+mIris26975CZslRingBuffer.size());
++        return best;
++    }
++
+     private void iris26976CEndAdmission(long generation) {
+         synchronized(mZslBufferLock) {
+             if(generation==mIris26976CAdmissionGeneration) {
+                 mIris26976CCaptureAdmission=false;
++                mIris27062SnapshotPinned=false;
+                 mIris26980CWaitingForLock=false;
+                 if (mIris26977CPendingPreview != null && !mIris26977CPendingPreview.isTransferred()) mIris26977CPendingPreview.close();
+                 mIris26977CPendingPreview = null;
+@@ -13169,6 +13215,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+     private void iris26972CStartIndependentCamera2(boolean night) {
+         final long shutterAdmissionNs = android.os.SystemClock.elapsedRealtimeNanos();
+         final long generation;
++        final TotalCaptureResult cShutterWitness27061;
+         synchronized(mZslBufferLock) {
+             if(mIris26976CCaptureAdmission) {
+                 iris26679RejectShutter("C_ADMISSION_BUSY","Experiment C is preparing its RAW burst");
+@@ -13178,9 +13225,10 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+             // No shutter-time AE/manual/highlight-lock wait; freeze a confirmed pair.
+             mIris26980CWaitingForLock=false;
+             generation=++mIris26976CAdmissionGeneration;
++            final boolean hdrSnapshot=!night && iris27006CAutomatic() && PhotonCamera.getSettings().rawSaver==0;
++            cShutterWitness27061=hdrSnapshot ? iris27062CFreezeSnapshotWitnessLocked(shutterAdmissionNs) : null;
++            mIris27062SnapshotPinned=cShutterWitness27061!=null;
+         }
+-        final TotalCaptureResult cShutterWitness27061 = !night && iris27006CAutomatic() &&
+-                PhotonCamera.getSettings().rawSaver==0 ? iris26996CConfirmedAtShutter(false) : null;
+         com.hinnka.mycamera.processor.experimentc.Iris26977CDonorPrewarm.cancel();
+         final com.particlesdevs.photoncamera.ui.camera.views.viewfinder.GLPreview view = mTextureView;
+         final com.particlesdevs.photoncamera.processing.experimentc.Iris26977CPreviewTicket previewTicket;
+@@ -13373,9 +13421,8 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+         final int cRawSaver27020 = PhotonCamera.getSettings().rawSaver;
+         // Optional auxiliary RAW capture is isolated from repeating AE and the NORMAL burst.
+         final boolean cAuxEligible27020 = !night && !cUserManualExposure && cRawSaver27020==0;
+-        // HDR transaction: 0=fresh pilot in flight, 1=pilot acknowledged,
+-        // 2=aux in flight, 5=aux acknowledged/draining, 4=remaining NORMALs
+-        // in flight, 3=final sequence acknowledged. One reader/owner/deadline.
++        // HDR transaction: 0=NORMAL top-up in flight, 1=NORMAL drain,
++        // 2=aux in flight, 5=aux acknowledged/draining, 3=final acknowledgement.
+         final java.util.concurrent.atomic.AtomicInteger cAuxPhase27020 = new java.util.concurrent.atomic.AtomicInteger();
+         if (cPhysicalPreview == null) {
+             iris26679RejectShutter("C_PHYSICAL_SENSOR_RESULT_UNAVAILABLE", "Experiment C received no usable physical sensor exposure");
+@@ -13384,7 +13431,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+         final CaptureRequest cProducingRequest = preview.getRequest();
+         final boolean cCurrentMeter = cProducingRequest==mIris26975CProvenMeterRequest &&
+                 mIris26975CProvenMeterSession==mCaptureSession;
+-        final boolean cCurrentRaw = cCurrentMeter && cProducingRequest==mIris26975CProvenRawPreviewRequest &&
++        final boolean cCurrentRaw = (cCurrentMeter || (cAuxEligible27020 && cShutterWitness27061==preview)) && cProducingRequest==mIris26975CProvenRawPreviewRequest &&
+                 mIris26975CProvenRawPreviewSession==mCaptureSession && mIris26975CProvenRawPreviewReader==mImageReaderRaw;
+         final Integer cRequestedAe = cProducingRequest.get(CaptureRequest.CONTROL_AE_MODE);
+         final Long cRequestedShutter = cProducingRequest.get(CaptureRequest.SENSOR_EXPOSURE_TIME);
+@@ -13453,7 +13500,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                 Log.i(TAG,"IRIS_26975_C_HIGHLIGHT_DEFERRED preserveDonorMeteredFlickerExposure=true");
+             long selectedSs=donorExposure.shutterNs;
+             int selectedIso=donorExposure.iso;
+-            if(!night && !cUserManualExposure && requestReady && cCurrentRaw) {
++            if(!night && !cUserManualExposure && requestReady && cCurrentRaw && !cSnapshotPair27061) {
+                 final com.particlesdevs.photoncamera.processing.experimentc.Iris26975CRawHighlightMeter.Measurement liveMeter=
+                         iris26975CMeterOwnRawAtShutter(cPhysicalCharacteristics,cPhysicalPreview,selectedSs,selectedIso,true);
+                 if(liveMeter!=null && ss!=null && gain!=null) {
+@@ -13688,6 +13735,16 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                     cReader.getMaxImages() - 3));
+             eligible.sort(java.util.Comparator.comparingLong(Image::getTimestamp));
+             if(cAuxEligible27020 && !paired.containsKey(cWitnessTs27061))eligible.clear();
++            if(cAuxEligible27020 && eligible.size()>1) {
++                long[] ts=new long[eligible.size()];
++                for(int i=0;i<ts.length;i++)ts[i]=eligible.get(i).getTimestamp();
++                Long cadence=cPhysicalPreview.get(CaptureResult.SENSOR_FRAME_DURATION);
++                int start=com.particlesdevs.photoncamera.processing.experimentc.Iris27062CSnapshotPolicy.contiguousSuffix(ts,cadence==null?0L:cadence);
++                if(start>0){
++                    Log.i(TAG,"IRIS_27062_ZSL_GAP_PRUNE stale="+start);
++                    eligible.subList(0,start).clear();
++                }
++            }
+             // A partial unlocked AE group may not be reproducible by a fresh AE-OFF request
+             // (observed ISO 6404 versus request limit 6400). Only all-pre-shutter or
+             // an identical proved locked request may seed a mixed pre/post group.
+@@ -13846,9 +13903,8 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                 if(!cAuxEligible27020)cameraEventsListener.onProcessingStarted("Experiment C complete RAW burst processing");
+             })) throw new IllegalStateException("C complete RAW UI handler closed");
+         });
+-        // A fresh NORMAL reference is paired first; SHORT/LONG are requested
+-        // immediately from its actual physical metadata, not after the long
+-        // temporal burst. The remaining NORMALs share this shutter owner.
++        // Complete the contiguous NORMAL snapshot/top-up before auxiliary acquisition.
++        // A single auxiliary phase follows; it never interrupts the NORMAL stack.
+         final Runnable[] cContinueNormals27047 = new Runnable[1];
+         // Retain the original builder only for the fresh direct-camera HDR pilot.
+         // Building a separate recovery request later does not mutate any submitted request.
+@@ -13933,6 +13989,13 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                         b.set(CaptureRequest.CONTROL_AE_LOCK,false);
+                         b.set(CaptureRequest.SENSOR_EXPOSURE_TIME,r.shutterNs);
+                         b.set(CaptureRequest.SENSOR_SENSITIVITY,r.iso);
++                        final Long maxDuration27062=cPhysicalCharacteristics.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION);
++                        if(openedKeys27022!=null && openedKeys27022.contains(CaptureRequest.SENSOR_FRAME_DURATION) && maxDuration27062!=null && maxDuration27062>=r.shutterNs) {
++                            final long duration27062=Math.min(maxDuration27062,Math.max(33_333_333L,r.shutterNs+2_000_000L));
++                            b.set(CaptureRequest.SENSOR_FRAME_DURATION,duration27062);
++                            if(!direct27022 && physicalKeys27022!=null && physicalKeys27022.contains(CaptureRequest.SENSOR_FRAME_DURATION))
++                                b.setPhysicalCameraKey(CaptureRequest.SENSOR_FRAME_DURATION,duration27062,cActualRoute.characteristicsId);
++                        }
+                         b.set(CaptureRequest.FLASH_MODE,CaptureRequest.FLASH_MODE_OFF);
+                         b.set(CaptureRequest.NOISE_REDUCTION_MODE,CaptureRequest.NOISE_REDUCTION_MODE_OFF);
+                         b.set(CaptureRequest.EDGE_MODE,CaptureRequest.EDGE_MODE_OFF);
+@@ -14011,7 +14074,6 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+         // These tags prove per-request ownership even if another Camera2 client
+         // emits TotalCaptureResults on the same background Handler.
+         final java.util.ArrayList<CaptureRequest> requests = new java.util.ArrayList<>(frames);
+-        final java.util.ArrayList<CaptureRequest.Builder> cNormalBuilders27061 = new java.util.ArrayList<>();
+         final boolean cReuseLocked27061=cLockedGroup&&!cAuxEligible27020;
+         try {
+             for (int i = cPreShutterImages.size(); i < frames; i++) {
+@@ -14062,7 +14124,6 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                 }
+                 if(cAuxEligible27020){
+                     cFreezeFocus27061.accept(b,cPhysicalPreview.get(CaptureResult.LENS_FOCUS_DISTANCE));
+-                    cNormalBuilders27061.add(b);
+                 }
+                 b.setTag(new Iris26972CFrameTag(owner, i));
+                 requests.add(b.build());
+@@ -14208,7 +14269,7 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                         cAuxPhase27020.set(3);cSequenceFence.markCameraSequenceEnded();cReleaseAfterSequence.run();return;
+                     }
+                     final boolean pilot27047=cAuxEligible27020 && cAuxPhase27020.get()==0;
+-                    final int missing=pilot27047 ? (owner.acceptedResultCount()==0?1:0) : owner.remainingResultSlots();
++                    final int missing=owner.remainingResultSlots();
+                     if(missing>0 && owner.isCollecting() && (!cAuxEligible27020 || (pilot27047 && submittedRetries27061<2))) {
+                         final int retryCount=Math.min(missing,owner.attemptsRemaining());
+                         if(retryCount>0) {
+@@ -14250,9 +14311,12 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                         if(!cAuxPhase27020.compareAndSet(0,1))return;
+                         if(cSequenceFence.isTerminalDelivered() || !owner.isCollecting()) {
+                             cAuxPhase27020.set(3);cSequenceFence.markCameraSequenceEnded();cReleaseAfterSequence.run();
+-                        } else if(owner.acceptedResultCount()!=1) {
++                        } else if(owner.acceptedResultCount()<1) {
+                             cAuxPhase27020.set(3);cSequenceFence.markCameraSequenceEnded();owner.onCaptureFailed("HDR fresh reference unavailable");
+-                        } else owner.onHdrReferenceSequenceEnded27047();
++                        } else {
++                            owner.onHdrReferenceSequenceEnded27047();
++                            captureHandler.postDelayed(owner::onNormalDrainDeadline27062,500L);
++                        }
+                         return;
+                     }
+                     if(cAuxEligible27020)cAuxPhase27020.set(3);
+@@ -14288,40 +14352,37 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                 }
+             };
+             if(cAuxEligible27020)cContinueNormals27047[0]=() -> {
+-                if(mIris26972CShutterSession!=owner || mCaptureSession!=captureSession || cHardRecovery27003.get() ||
+-                        cSequenceFence.isTerminalDelivered() || !owner.isCollecting()) {
+-                    if(cAuxPhase27020.compareAndSet(5,3))cSequenceFence.markCameraSequenceEnded();
+-                    cReleaseAfterSequence.run();return;
+-                }
+-                if(!cAuxPhase27020.compareAndSet(5,4))return;
+-                final int from27061=cPreShutterImages.isEmpty()?1:0;
+-                if(from27061>=requests.size()){
+-                    cAuxPhase27020.set(3);cSequenceFence.markCameraSequenceEnded();owner.onSequenceReady();cReleaseAfterSequence.run();return;
+-                }
+-                try {
+-                    final java.util.ArrayList<CaptureRequest> tail27061=new java.util.ArrayList<>();
+-                    final float focus27061=owner.hdrNormalFocus27061();
+-                    for(int i=from27061;i<requests.size();i++){
+-                        CaptureRequest.Builder b=cNormalBuilders27061.get(i);
+-                        cFreezeFocus27061.accept(b,focus27061);tail27061.add(b.build());
+-                    }
+-                    cBurstCallEntered[0]=true;
+-                    cActiveSequence[0]=captureSession.captureBurst(tail27061,onlyC,captureHandler);
+-                    Log.i(TAG,"IRIS_27061_NORMAL_TOPUP count="+tail27061.size());
+-                } catch(CameraAccessException|RuntimeException uncertain) {
+-                    // Physical ownership cannot be released on an uncertain submit.
+-                    owner.onCaptureFailed("HDR remaining NORMAL submission uncertain: "+uncertain.getMessage());
+-                }
++                // Aux RAWs are sealed; no subsequent NORMAL burst exists.
++                // Serialize sequence retirement on the capture handler.
++                if(!captureHandler.post(()->{
++                    if(!cAuxPhase27020.compareAndSet(5,3))return;
++                    cSequenceFence.markCameraSequenceEnded();
++                    if(mIris26972CShutterSession==owner && mCaptureSession==captureSession &&
++                            !cHardRecovery27003.get() && !cSequenceFence.isTerminalDelivered() && owner.isCollecting())
++                        owner.onSequenceReady();
++                    cReleaseAfterSequence.run();
++                }))throw new IllegalStateException("HDR completion handler closed");
+             };
+             if(cAuxEligible27020 && !cPreShutterImages.isEmpty()){
+-                // The snapshot already has its immutable physical reference; no new pilot.
+-                // Copy retained leases off the Camera2 handler, then plan both auxiliaries.
+-                if(!cAuxPhase27020.compareAndSet(0,1))throw new IllegalStateException("HDR snapshot phase");
++                // Copy retained RAW leases before submitting the missing NORMALs.
+                 if(!new Handler(cRawThread.getLooper()).post(()->{
+                     if(!owner.stageSnapshot27061())return;
+                     if(!captureHandler.post(()->{
+                         if(mIris26972CShutterSession!=owner||cHardRecovery27003.get()||!owner.isCollecting())return;
+-                        owner.onHdrReferenceSequenceEnded27047();owner.activate();
++                        owner.activate();
++                        if(requests.isEmpty()) {
++                            if(!cAuxPhase27020.compareAndSet(0,1))return;
++                            owner.onHdrReferenceSequenceEnded27047();
++                            captureHandler.postDelayed(owner::onNormalDrainDeadline27062,500L);
++                            return;
++                        }
++                        try {
++                            cBurstCallEntered[0]=true;
++                            cActiveSequence[0]=captureSession.captureBurst(requests,onlyC,captureHandler);
++                            Log.i(TAG,"IRIS_27062_CONTIGUOUS_NORMAL_TOPUP count="+requests.size());
++                        }catch(CameraAccessException|RuntimeException uncertain){
++                            owner.onCaptureFailed("HDR NORMAL submission uncertain: "+uncertain.getMessage());
++                        }
+                     }))owner.onCaptureFailed("HDR snapshot launch handler closed");
+                 }))throw new IllegalStateException("HDR snapshot RAW handler closed");
+                 return;
+@@ -14341,10 +14402,9 @@ private long mMotionUnifiedLastUpdateMs = 0L;
+                 Log.i(TAG, "IRIS_26975_V4_C_ALL_PRE_SHUTTER frames=" + frames);
+                 return;
+             }
+-            if(cAuxEligible27020)owner.activate(); // no pre-shutter RAW: first real fresh NORMAL pilot owns reference
++            if(cAuxEligible27020)owner.activate(); // no ZSL: first accepted real NORMAL owns reference
+             cBurstCallEntered[0] = true;
+-            final int sequenceId = captureSession.captureBurst(cAuxEligible27020 ?
+-                    java.util.Collections.singletonList(requests.get(0)) : requests, onlyC, captureHandler);
++            final int sequenceId = captureSession.captureBurst(requests, onlyC, captureHandler);
+             cActiveSequence[0]=sequenceId;
+             Log.i(TAG, "IRIS_26974_C_BURST_SUBMITTED sequence=" + sequenceId +
+                     " frames=" + frames + " exposureNs=" + exposure + " iso=" + iso);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris27020CAuxiliaryPolicy.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris27020CAuxiliaryPolicy.java
+index 570d6d640afc8dbd083fcd1cb90d9e707147ca3d..9a4d2756490600459727d65a0a4c5c43a6468165 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris27020CAuxiliaryPolicy.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris27020CAuxiliaryPolicy.java
+@@ -135,7 +135,10 @@ public final class Iris27020CAuxiliaryPolicy {
+         public final long normalShutterNs;
+         public final int normalIso, normalCount;
+         public final List<Request> auxiliary;
+-        private Plan(long ss,int iso,int count,List<Request> extra) {
++        public final boolean snapshot27062;
++        private Plan(long ss,int iso,int count,List<Request> extra) {this(ss,iso,count,extra,false);}
++        private Plan(long ss,int iso,int count,List<Request> extra,boolean snapshot) {
++            snapshot27062=snapshot;
+             normalShutterNs=ss; normalIso=iso; normalCount=count;
+             auxiliary=Collections.unmodifiableList(new ArrayList<>(extra));
+         }
+@@ -151,7 +154,7 @@ public final class Iris27020CAuxiliaryPolicy {
+                             long normalSs,int normalIso,int normalCount,
+                             long minSs,int maxAnalogIso,int extraSlots,
+                             Evidence scene,Noise normalNoise,List<Noise> gains) {
+-        if(normalSs<=0 || normalIso<=0 || normalCount<2 || normalCount>30)
++        if(normalSs<=0 || normalIso<=0 || normalCount<1 || normalCount>30)
+             throw new IllegalArgumentException("invalid frozen NORMAL group");
+         ArrayList<Request> out=new ArrayList<>();
+         if(!eligible || !matchedEvidence || scene==null || minSs<=0 || extraSlots<=0)
+@@ -236,6 +239,31 @@ public final class Iris27020CAuxiliaryPolicy {
+         return new Plan(normalSs,normalIso,normalCount,out);
+     }
+ 
++    /** Snapshot-private LONG exposure budget. Preserve the validated 4/16 SHORT
++     * probes. Use the recovered scene-adaptive LONG count and 8x exposure target,
++     * with bounded analog gain, shutter and actual anti-flicker constraints.
++     * A request is not fusion permission; actual RAW response owns acceptance. */
++    public static Plan planSnapshot27062(long ss,int iso,int count,long minSs,long maxSs,
++            int minIso,int maxAnalogIso,int slots,long flickerPeriodNs,Evidence scene,Noise normal) {
++        Plan initial=planWithGainProbe(true,true,ss,iso,count,minSs,minIso,maxAnalogIso,slots,scene,normal);
++        ArrayList<Request> out=new ArrayList<>();
++        for(Request request:initial.auxiliary) if(request.role==Role.HIGHLIGHT_SHORT) out.add(request);
++        if(scene!=null && scene.shadowRanges.length>0 && normal!=null && normal.iso==iso &&
++                maxSs>=ss && minIso>0 && maxAnalogIso>=iso && out.size()<Math.min(5,slots)) {
++            int wanted=scene.shadowShare>=.30 || scene.deepShadowShare>=.15 ? 3 : scene.shadowShare>=.10 ? 2 : 1;
++            int gain=(int)Math.min((long)maxAnalogIso,8L*iso);
++            long limit=Math.min(maxSs,Math.max(ss,50_000_000L));
++            long time=Math.max(ss,Math.min(limit,Math.round(ss*(8.0*iso/gain))));
++            if(time<=1.02*ss)time=ss;
++            if(time>ss && flickerPeriodNs>0 && time>=flickerPeriodNs) {
++                time=Math.max(ss,(time/flickerPeriodNs)*flickerPeriodNs);
++            }
++            if(physicalRoleMatches27062(ss,iso,Role.SHADOW_GAIN,time,gain))
++                for(int i=0;i<wanted && out.size()<Math.min(5,slots);i++)out.add(new Request(Role.SHADOW_GAIN,time,gain));
++        }
++        return new Plan(ss,iso,count,out,true);
++    }
++
+     /** Actual physical per-phase noise coefficients. Require at least 10% variance
+      * improvement in deep shadows, with actual source headroom. Per-tap admission
+      * is still required because this test does not measure spatial motion. */
+@@ -254,8 +282,12 @@ public final class Iris27020CAuxiliaryPolicy {
+      * and per-tap variance remain the final fusion authority. No fixed signal probe.
+      */
+     public static int beneficialShadowQuads(Noise normal, Noise gain, Evidence evidence) {
+-        if(normal==null||gain==null||evidence==null||gain.iso<=normal.iso||gain.iso>32L*normal.iso)return 0;
+-        double k=normal.iso/(double)gain.iso;
++        if(normal==null||gain==null)return 0;
++        return beneficialShadowQuads27062(normal,gain,evidence,gain.iso/(double)normal.iso);
++    }
++    public static int beneficialShadowQuads27062(Noise normal,Noise gain,Evidence evidence,double exposureRatio) {
++        if(normal==null||gain==null||evidence==null||!Double.isFinite(exposureRatio)||exposureRatio<=1||exposureRatio>32)return 0;
++        double k=1/exposureRatio;
+         int count=0;
+         for(int i=0;i<evidence.shadowRanges.length;i+=2) {
+             double lo=evidence.shadowRanges[i],hi=evidence.shadowRanges[i+1];
+@@ -281,7 +313,19 @@ public final class Iris27020CAuxiliaryPolicy {
+         return actualIso<=normalIso && actualSs<=normalSs/2 && ratio>=2.0 && ratio<=17.0;
+     }
+ 
++    public static boolean physicalRoleMatches27062(long normalSs,int normalIso,Role role,long actualSs,int actualIso) {
++        if(role!=Role.SHADOW_GAIN)return physicalRoleMatches27041(normalSs,normalIso,role,actualSs,actualIso);
++        if(normalSs<=0||normalIso<=0||actualSs<=0||actualIso<normalIso)return false;
++        double ratio=(actualSs/(double)normalSs)*(actualIso/(double)normalIso);
++        return actualSs>=normalSs*.95 && actualSs<=Math.max(normalSs,50_000_000L)*1.05 && ratio>=1.5 && ratio<=32;
++    }
++
+     public static boolean actualMatches(Plan p, Request r, long actualSs, int actualIso) {
++        if(p!=null && p.snapshot27062) {
++            return r!=null && p.auxiliary.contains(r) && physicalRoleMatches27062(p.normalShutterNs,p.normalIso,r.role,actualSs,actualIso)
++                && Math.abs(actualSs/(double)r.shutterNs-1)<=.05
++                && Math.abs(actualIso/(double)r.iso-1)<=.10;
++        }
+         if(p==null || r==null || !p.auxiliary.contains(r) ||
+                 !physicalRoleMatches27041(p.normalShutterNs,p.normalIso,r.role,actualSs,actualIso)) return false;
+         return r.role==Role.SHADOW_GAIN || Math.abs(actualSs/(double)r.shutterNs-1)<=.05;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris27062CSnapshotPolicy.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris27062CSnapshotPolicy.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..708efbab8cc56dc4d752e57da927b391d9b2f785
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/experimentc/Iris27062CSnapshotPolicy.java
+@@ -0,0 +1,56 @@
++package com.particlesdevs.photoncamera.processing.experimentc;
++
++/** Iris cadence-based snapshot bounds. These are adaptation parameters, not recovered ArkCam constants. */
++public final class Iris27062CSnapshotPolicy {
++    private Iris27062CSnapshotPolicy() {}
++    public static long freshnessNs(long cadenceNs) {
++        long cadence=Math.max(0L,Math.min(250_000_000L,cadenceNs));
++        return Math.min(750_000_000L,Math.max(150_000_000L,3L*cadence));
++    }
++    public static boolean fresh(long now,long arrival,long timestamp,boolean realtime,long limit) {
++        if(now<=0||arrival<=0||timestamp<=0||limit<=0||arrival>now||now-arrival>limit)return false;
++        return !realtime||(timestamp<=now&&now-timestamp<=limit);
++    }
++    /** Conservative Iris candidate: reject only strongly measurable severe blur.
++     * This is not a recovered ArkCam NORMAL sharpness threshold. */
++    public static boolean severeBlur(double score, double anchor, double gradient, double noise, int samples,
++                                     double anchorGradient, double anchorNoise, int anchorSamples) {
++        if(samples<1024||anchorSamples<1024||!Double.isFinite(score)||!Double.isFinite(anchor)||
++            !Double.isFinite(gradient)||!Double.isFinite(noise)||!Double.isFinite(anchorGradient)||
++            !Double.isFinite(anchorNoise)||noise<0||anchorNoise<0||gradient<=0||anchorGradient<=0||
++            anchor<=0||anchorGradient<2*anchorNoise||gradient<2*noise)return false;
++        return score<0.25*anchor;
++    }
++    /** Early LONG rejection only with comparable, unclipped, measured texture.
++     * Exposure-normalize the squared gradient score before comparison. Inconclusive
++     * evidence defers to calibrated spatial admission, never grants fusion. */
++    public static boolean longBlur(double ratio,double score,double anchor,double gradient,double noise,int samples,
++            double anchorGradient,double anchorNoise,int anchorSamples,double saturation,double anchorSaturation) {
++        if(!Double.isFinite(ratio)||ratio<1.5||ratio>32||!Double.isFinite(saturation)||!Double.isFinite(anchorSaturation)||
++            saturation<0||anchorSaturation<0||saturation>.001||anchorSaturation>.001||samples<1024||anchorSamples<1024||
++            Math.abs(samples/(double)anchorSamples-1)>.05||!Double.isFinite(score)||!Double.isFinite(anchor)||anchor<=0||
++            !Double.isFinite(gradient)||!Double.isFinite(noise)||!Double.isFinite(anchorGradient)||!Double.isFinite(anchorNoise)||
++            noise<0||anchorNoise<0||gradient<=0||anchorGradient<=0||gradient<2*noise||anchorGradient<2*anchorNoise)return false;
++        return score/(ratio*ratio)<.35*.35*anchor;
++    }
++    /** Determine the connected timestamp epoch containing the protected anchor.
++     * Sorted inputs, strictly increasing timestamps; no donor crosses a gap. */
++    public static int[] anchorEpoch(long[] ordered,int anchor,long exposureNs) {
++        if(ordered==null||anchor<0||anchor>=ordered.length||ordered[anchor]<=0)throw new IllegalArgumentException("anchor");
++        // 500ms minimum and an exposure-scaled allowance for low-light cadence.
++        long bound=Math.max(500_000_000L,4L*Math.min(2_000_000_000L,Math.max(0L,exposureNs)));
++        int lo=anchor,hi=anchor;
++        while(lo>0&&ordered[lo-1]>0&&ordered[lo]>ordered[lo-1]&&ordered[lo]-ordered[lo-1]<=bound)lo--;
++        while(hi+1<ordered.length&&ordered[hi+1]>ordered[hi]&&ordered[hi+1]-ordered[hi]<=bound)hi++;
++        return new int[]{lo,hi+1};
++    }
++    /** The latest valid paired reference owns its contiguous capture epoch. */
++    public static int contiguousSuffix(long[] ordered,long cadenceNs) {
++        if(ordered==null||ordered.length==0)return 0;
++        long bound=freshnessNs(cadenceNs);
++        for(int i=ordered.length-1;i>0;i--){
++            if(ordered[i]<=ordered[i-1]||ordered[i-1]<=0||ordered[i]-ordered[i-1]>bound)return i;
++        }
++        return 0;
++    }
++}
+diff --git a/app/version.properties b/app/version.properties
+index 387f4eb5943666b080263c86d43e73b692d968f9..1b2559ce601d716cc6363d0b0b8fac1f4f2d3981 100644
+--- a/app/version.properties
++++ b/app/version.properties
+@@ -1,4 +1,4 @@
+ VERSION_MAJOR=0
+ VERSION_MINOR=9726440
+-VERSION_NAME=0.9727061
+-VERSION_BUILD=27061
++VERSION_NAME=0.9727062
++VERSION_BUILD=27062
