@@ -1,0 +1,2 @@
+# Photon 27063 controlled device trial
+Upload stages 1, 2 and 3 in order using the included path lists. Same successful 27062 Actions compiler, cache, assembly and publication procedure. 9 modified, 1 added, 2751 protected. Private pre-shutter RAW ownership, independent pending metadata and stall recovery; independent physical HAL shutter-time WB. No new AWB algorithm. RAW replay is diagnostic only because the existing dump lacks shutter-time preview WB. Device verification and real Android compilation remain outstanding; Actions must pass before testing an APK.
