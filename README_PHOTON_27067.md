@@ -1,0 +1,7 @@
+# Photon 27067 — LONG and SDR PGTM validation
+Upload the three stages in the same order and on the same branch as 27066. Same verified compiled 27063 authority and previous sealed 27066 source are reconstructed by the existing guarded build mechanism. No production parity or device IQ approval is claimed.
+
+- LONG: full local geometric certificate (1.0), direct per-phase noise-normalized residual, inherited hard motion quarantine, inward-only weight transition and retained existing exact nearest center gate; unsupported regions remain NORMAL. May reduce usable LONG coverage in textureless areas. SHORT and NORMAL paths remain unchanged.
+- SDR Google LTM spatial-only PGTM: positive broad reflected exposure field (three separable box passes per axis, radius dimension/16); removes previous neighbor-luminance max guard only for the matching spatial map. Original HDR map and other PGTM modes unchanged. Mean map gain preserved, not a proof of image brightness or color parity. SDR base changes can affect JPEG/R reconstruction.
+- ZSL, AWB, denoising, sharpening, diagnostics, DNG, Night, Experiment A/B and Super Res ON untouched versus 27066.
+- Actual full-resolution production replay of 27066 failing captures is unavailable. This is a source-based validation candidate, not a certified permanent fix. No new diagnostic uploads are required to build. Real GLSL/SPIR-V, full inherited host checks and Android compilation remain mandatory in Actions. Device IQ remains necessary.
