@@ -297,8 +297,8 @@ internal class Iris27024StageDump private constructor(
             temp.outputStream().use{it.write(value.toByteArray(Charsets.UTF_8));it.fd.sync()}
             check(temp.renameTo(file)){"durable marker ${file.name}"}
             // A ready rename must survive process death. Android/Linux supports fsync on a directory.
-            val fd=android.system.Os.open(checkNotNull(file.parentFile).absolutePath,android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_DIRECTORY,0)
-            try{android.system.Os.fsync(fd)}finally{android.system.Os.close(fd)}
+            val fd=android.system.Os.open(checkNotNull(file.parentFile).absolutePath,android.system.OsConstants.O_RDONLY,0)
+            try{check(android.system.OsConstants.S_ISDIR(android.system.Os.fstat(fd).st_mode)){"not a diagnostic directory"};android.system.Os.fsync(fd)}finally{android.system.Os.close(fd)}
         }
         fun current()=active.get()
         fun replayDraw27037(program:Int,quad:Boolean=false){
