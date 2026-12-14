@@ -1,0 +1,6 @@
+# Photon 27068 — Photo RAW exposure authority validation
+Upload the same three stages in order on the same branch. The exact 27067 expected source is reconstructed over the same pinned compiled 27063 authority; 27067 compiled Actions artifact was not independently fetched.
+
+- Experiment C Super Res OFF Photo only: explicitly pass the valid merged range EV or zero to profile preparation. OEM post-RAW sensitivity boost is logged but not applied. This also closes the nullable fallback in RawProcessor without editing that shared owner.
+- Preserve accepted SHORT range normalization, capture-request EV and all Night/other-mode behavior. Do not change AE, scene exposure estimator, PGTM, tone algorithms, WB, fusion or sharpening. 2759 of 2761 27067 source files are byte-identical; only the Photo engine and version changed. No performance changes.
+- Same guard, host checks, pinned compiler and mandatory Android assembleDebug. No on-device brightness or image-quality certification. Physical exposure, tone mapping and other automatic scene-exposure behavior can still vary; removing the OEM boost is not absolute photometric calibration. Test daylight and dark scenes, ZSL and fresh capture, with the same settings.
