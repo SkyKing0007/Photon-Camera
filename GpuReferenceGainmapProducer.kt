@@ -172,7 +172,6 @@ class GpuReferenceGainmapProducer : GainmapProducer {
                             if(mode==1){
                                 hdrShoulder27042=Iris27028SdrPolicy.planHdrShoulder27042(data)
                                 // Keep existing compact diagnostic region selector's sentinel convention.
-                                dump27037?.selectFinalToneRegions27037(data,sampleSize)
                                 hdrShoulder27042?.let{dump27037?.floats("hdr_shoulder27042",it,finalReplay=true)}
                             }
                             return Iris27028SdrPolicy.planCaptureHighlight27032(data){ reason ->
@@ -320,7 +319,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
         val height = downsampleDimension(sdrBase.height, config.downsample)
         // This metadata describes when the encoded content gain has been fully applied. It is
         // not the current panel's capability; Android supplies that capability at playback.
-        var fullHdrRatio = config.maxGainRatio
+        var fullHdrRatio = if(source.preToneSdr27001!=null)4f else config.maxGainRatio
 
         val lutLuminanceGainMap = source.lutLuminanceGainMap?.bitmap ?: return null
         if (hdrReference.width != sdrBase.width || hdrReference.height != sdrBase.height ||
@@ -359,26 +358,53 @@ class GpuReferenceGainmapProducer : GainmapProducer {
                 try {
                     hdrShoulder27042=cachedHdrShoulder27042?.takeIf { cachedScene27038===scene27034 }
                     sceneTexture27034=takeScene27038(scene27034)
+                    // 27049: use the existing capture-global observed peak, or a small
+                    // observed-only gain calibration probe when no censored-white plan exists.
+                    // Never use a per-pixel exposure or censor threshold to select gain.
+                    if(hdrShoulder27042==null) {
+                        val calibration=createRenderTarget(256,256,float27032=true)
+                        try {
+                            renderRawLumaResidualPass(calibration,lutLuminanceGainTexture,sdrTexture,hdrTexture,true,
+                                config.minGainRatio,config.maxGainRatio,strength,sceneTexture27034,true,
+                                checkNotNull(sceneExposure27035),null,probe27049=true)
+                            val bytes=ByteBuffer.allocateDirect(256*256*16).order(ByteOrder.nativeOrder())
+                            GLES30.glReadPixels(0,0,256,256,GLES30.GL_RGBA,GLES30.GL_FLOAT,bytes)
+                            checkGlError("27049 observed HDR calibration")
+                            bytes.position(0)
+                            val values=bytes.asFloatBuffer()
+                            val observed=ArrayList<Float>()
+                            for(i in 0 until 256*256) {
+                                val x=values.get(i*4)
+                                if(x.isFinite() && x>0f)observed.add(x)
+                            }
+                            observed.sort()
+                            // Same physical scene units as the inherited shoulder; use
+                            // the upper observed percentile, not an isolated maximum.
+                            val peak=if(observed.size>=64) observed[(.999f*observed.lastIndex).toInt()] else 0f
+                            hdrShoulder27042=floatArrayOf(0f,0f,peak,1f)
+                        } finally { calibration.release() }
+                    }
                     val probe=createRenderTarget(width,height,float27032=true)
                     ratioGrid27036=probe
                     renderRawLumaResidualPass(probe,lutLuminanceGainTexture,sdrTexture,hdrTexture,true,
                         config.minGainRatio,config.maxGainRatio,strength,sceneTexture27034,true,checkNotNull(sceneExposure27035),hdrShoulder27042)
                     // Reuse the exact measured ratio grid. A GPU maximum reduction reads
                     // one float texel, rather than downloading the entire RGBA32F grid.
-                    fullHdrRatio=try { reduceGainCapacity27036(probe,config.maxGainRatio) }
+                    val capacityFloor27043=if(preTone!=null)4f else config.maxGainRatio
+                    fullHdrRatio=try { reduceGainCapacity27036(probe,capacityFloor27043) }
                     catch(failure:Exception) {
                         PLog.w(TAG,"27036 GPU gain reduction unavailable: ${failure.message}")
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER,probe.framebufferId)
-                        measureGainCapacity27034(width,height,config.maxGainRatio)
+                        measureGainCapacity27034(width,height,capacityFloor27043)
                     }
                 } catch(failure:Exception){
                     PLog.w(TAG,"27034 adaptive HDR unavailable: ${failure.message}")
                     if(sceneTexture27034!=0)GLES30.glDeleteTextures(1,intArrayOf(sceneTexture27034),0)
-                    sceneTexture27034=0;fullHdrRatio=config.maxGainRatio
+                    sceneTexture27034=0;fullHdrRatio=if(preTone!=null)4f else config.maxGainRatio
                 } catch(failure:OutOfMemoryError){
                     PLog.w(TAG,"27034 adaptive HDR memory unavailable")
                     if(sceneTexture27034!=0)GLES30.glDeleteTextures(1,intArrayOf(sceneTexture27034),0)
-                    sceneTexture27034=0;fullHdrRatio=config.maxGainRatio
+                    sceneTexture27034=0;fullHdrRatio=if(preTone!=null)4f else config.maxGainRatio
                 }
             }
             PLog.i(TAG,"27034 adaptive HDR active=${sceneTexture27034!=0} fullRatio=$fullHdrRatio")
@@ -507,6 +533,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
         measure27034: Boolean = false,
         sceneExposure27035: Float = 1f,
         hdrShoulder27042: FloatArray? = null,
+        probe27049: Boolean = false,
     ) {
         GLES30.glUseProgram(rawLumaResidualProgram)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.framebufferId)
@@ -526,7 +553,7 @@ class GpuReferenceGainmapProducer : GainmapProducer {
         GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uScene27034"),3)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uAdaptive27034"),if(sceneTexture27034!=0)1 else 0)
         GLES30.glUniform2f(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMapSize27034"),target.width.toFloat(),target.height.toFloat())
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMeasure27034"),if(measure27034)1 else 0)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uMeasure27034"),if(probe27049)4 else if(measure27034)1 else 0)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uRatioGrid27036"),2)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uSceneExposure27035"),sceneExposure27035)
         GLES30.glUniform4fv(GLES30.glGetUniformLocation(rawLumaResidualProgram,"uHdrShoulder27042"),1,hdrShoulder27042 ?: FloatArray(4),0)
@@ -860,6 +887,8 @@ class GpuReferenceGainmapProducer : GainmapProducer {
             in vec2 vTexCoord;
             out vec4 fragColor;
             uniform sampler2D uPhoto;
+            const float uStrength27053=1.0;
+            const float uJoin27053=0.28;
             uniform float uNaturalStrength27012;
             uniform int uMeasure27013;
             uniform int uAdaptive27013;
@@ -1090,6 +1119,14 @@ class GpuReferenceGainmapProducer : GainmapProducer {
             }
             float captureCurve27032(float x){
                 vec4 a=uCaptureX27032,b=uCaptureY27032,m=uCaptureSlope27032;
+                if(uSceneShoulder27042!=0 && x<a.z){
+                    float z=log(max(x,1e-12)),z0=log(a.x),z1=log(a.y),z2=log(a.z);
+                    float s0=(b.y-b.x)/(z1-z0),s1=(b.z-b.y)/(z2-z1);
+                    float m1=2.0*s0*s1/max(s0+s1,1e-6),m2=min(m.z*a.z,3.0*s1);
+                    if(z<=z0)return max(0.0,b.x+(z-z0)*s0);
+                    if(z<=z1)return captureSegment27032(z,z0,z1,b.x,b.y,s0,m1);
+                    return captureSegment27032(z,z1,z2,b.y,b.z,m1,m2);
+                }
                 if(x<=a.x)return b.x;
                 if(x<=a.y)return captureSegment27032(x,a.x,a.y,b.x,b.y,m.x,m.y);
                 if(x<=a.z)return captureSegment27032(x,a.y,a.z,b.y,b.z,m.y,m.z);
@@ -1105,11 +1142,12 @@ class GpuReferenceGainmapProducer : GainmapProducer {
                 if(x<=0.0)return old;
                 float o=encodeTone(y),sharedY=captureCurve27032(x);
                 float a=smoothstep(uCaptureX27032.x,uCaptureX27032.y,x),d=o-sharedY;
+                float lumaJoin27043=uSceneShoulder27042!=0?smoothstep(log(uCaptureX27032.x*.70),log(uCaptureX27032.y),log(x)):a;
                 const float width=.012;
-                if(a==0.0 && (uSceneShoulder27042!=0 || d<=-width))return old;
+                if(lumaJoin27043==0.0 && (uSceneShoulder27042!=0 || d<=-width))return old;
                 float v=clamp((d+width)/(2.0*width),0.0,1.0);
                 float limited=d<=-width?o:(d>=width?sharedY:o-width*v*v);
-                float target=uSceneShoulder27042!=0?mix(o,sharedY,a):mix(limited,sharedY,a),yp=decodeTone(target);
+                float target=uSceneShoulder27042!=0?mix(o,sharedY,lumaJoin27043):mix(limited,sharedY,a),yp=decodeTone(target);
                 vec3 oldDelta=(old-vec3(y))*(yp/max(y,1e-9));
                 vec3 newDelta=(scene-vec3(x))*(yp/max(x,1e-9))*uSaturation27005;
                 vec3 delta=mix(oldDelta,newDelta,a)*(1.0-smoothstep(.96,1.0,target));
@@ -1161,6 +1199,8 @@ class GpuReferenceGainmapProducer : GainmapProducer {
                 bool neutralInput=encoded.r==encoded.g && encoded.g==encoded.b;
                 vec3 rgb=uMeasure27013==1 ? naturalTone27012(referenceRgb,neutralInput) :
                     unifiedTone27013(referenceRgb,sourceLuma,neutralInput);
+                bool shadowEligible27053=true;
+                float terminalClip27060=0.;
                 vec3 yellowCandidate27033=rgb;
                 bool protectCapture27033=false;
                 if (uMeasure27013==0) rgb=balanceHdr27016(rgb,yellowCandidate27033);
@@ -1169,10 +1209,11 @@ class GpuReferenceGainmapProducer : GainmapProducer {
                     vec3 scene=sceneData.rgb;
                     uint evidence27036=packHalf2x16(vec2(sceneData.a,0.0))&65535u;
                     uint sceneTag27038=evidence27036&61440u;
-                    bool finiteScene27038=(sceneTag27038==8192u||sceneTag27038==12288u) &&
+                    bool finiteScene27038=(sceneTag27038==8192u||sceneTag27038==12288u||sceneTag27038==16384u) &&
                         !any(isnan(sceneData))&&!any(isinf(sceneData));
                     bool observed27036=finiteScene27038&&sceneTag27038==8192u;
                     float fallback=float(evidence27036&63u)/63.0;
+                    if(finiteScene27038&&sceneTag27038==16384u)terminalClip27060=fallback;
                     // Keep the identical ordinary SDR finish as the baseline, including
                     // the existing warm correction. A valid NORMAL scene can supply the
                     // highlight curve without SHORT, but must never restyle midtones.
@@ -1190,8 +1231,9 @@ class GpuReferenceGainmapProducer : GainmapProducer {
                         smoothstep(.76,.82,code27036)*smoothstep(.95,.985,peak27036));
                     rgb=legacy27036;
                     float sceneJoin27042=smoothstep(uCaptureX27032.x,uCaptureX27032.y,max(dot(scene,weights),0.0));
-                    if(uSceneShoulder27042!=0)highlight27036=sceneJoin27042>0.0?1.0:0.0;
+                    if(uSceneShoulder27042!=0)highlight27036=dot(scene,weights)>uCaptureX27032.x*.70?1.0:0.0;
                     if(finiteScene27038 && highlight27036>0.0) {
+                        shadowEligible27053=false;
                         vec3 rendered27036=captureFinish27032(legacy27036,scene);
                         // A single observed-scene luminance shoulder. Clipping risk
                         // retains conservative chroma at the SAME rendered luminance;
@@ -1204,12 +1246,35 @@ class GpuReferenceGainmapProducer : GainmapProducer {
                         vec3 conservative27036=softChroma27010(newY27036,oldDelta27036,.97);
                         rgb=mix(legacy27036,mix(rendered27036,conservative27036,fallback*(uSceneShoulder27042!=0?sceneJoin27042:1.0)),highlight27036);
                     }
+                    // One scene shoulder; no second confidence/hue-dependent white lift.
                     protectCapture27033=true;
                 }
                 if(uMeasure27013==0&&!protectCapture27033) {
                     rgb=yellowCandidate27033;
                     rgb=preserveWarm27034(rgb,encoded);
                 }
+                if (shadowEligible27053 && uMeasure27013==0 && uCaptureProbe27032==0) {
+                 float p27053=max(rgb.r,max(rgb.g,rgb.b));
+                 float q27053=encodeTone(p27053);
+                 if(q27053>0.0 && q27053<uJoin27053){
+                   float t=1.0-q27053/uJoin27053;
+                   float lifted=q27053*(1.0+uStrength27053*t*t);
+                   rgb*=decodeTone(lifted)/p27053;
+                   float sourcePeak27053=max(sourceLinear.r,max(sourceLinear.g,sourceLinear.b));
+                   float colorTrust27053=smoothstep(0.02,0.07,encodeTone(sourcePeak27053));
+                   float colorWeight27053=t*t*colorTrust27053;
+                   vec3 sourceDirection27053=sourceLinear*(dot(rgb,weights)/sourceLuma);
+                   vec3 colorDelta27053=sourceDirection27053-rgb;
+                   float ceiling27053=decodeTone(uJoin27053);
+                   for(int c27053=0;c27053<3;c27053++){if(colorDelta27053[c27053]>0.0)colorWeight27053=min(colorWeight27053,max(0.0,(ceiling27053-rgb[c27053])/colorDelta27053[c27053]));}
+                   rgb+=colorWeight27053*colorDelta27053;
+
+                 }
+                }
+                // Fully censored sensor samples have no measured highlight color.
+                // Terminal display white is not recovered radiance. Keep the scene
+                // and fit unchanged; gain follows the existing SDR-linked shoulder.
+                rgb=mix(rgb,vec3(1.),terminalClip27060);
                 fragColor=vec4(encodeTone(rgb.r),encodeTone(rgb.g),encodeTone(rgb.b),src.a);
             }
         """.trimIndent()
@@ -1260,6 +1325,15 @@ class GpuReferenceGainmapProducer : GainmapProducer {
             }
 
             void main() {
+                if(uMeasure27034==4){
+                    ivec2 size=textureSize(uScene27034,0);
+                    ivec2 at=clamp(ivec2(vTexCoord*vec2(size)),ivec2(0),size-1);
+                    vec4 scene=texelFetch(uScene27034,at,0);
+                    uint tag=packHalf2x16(vec2(scene.a,0.0))&61440u;
+                    float x=tag==8192u&&!any(isnan(scene))&&!any(isinf(scene))
+                        ?max(dot(scene.rgb,vec3(0.2126,0.7152,0.0722)),0.0):0.0;
+                    fragColor=vec4(x,0.0,0.0,1.0);return;
+                }
                 if(uMeasure27034==2){
                     ivec2 origin=ivec2(gl_FragCoord.xy)*4;
                     ivec2 size=textureSize(uRatioGrid27036,0);
@@ -1303,23 +1377,22 @@ class GpuReferenceGainmapProducer : GainmapProducer {
                 float boundedBoost = capacity * weightedExcess /
                     (capacity * (1.0 + normalizedStrength) + weightedExcess);
                 float strengthRatio = 1.0 + highlightWeight * headroomWeight * boundedBoost;
-                if (uRetune27001 != 0) {
-                    // 27017: calculate genuine incremental HDR light against the
-                    // final SDR raster. Monotonic in both SDR luminance and donor HDR
-                    // headroom; no scene-wide restraint, extra highlight pop or old
-                    // shoulder-vs-center gain inversion. Keep the existing ratio ceiling.
-                    float finalHighlight = smoothstep(0.40, 0.80, sdrLuma);
-                    float excessGain = capacity * excess * normalizedStrength /
-                        (capacity * (1.0 + normalizedStrength) + excess * normalizedStrength);
-                    strengthRatio = 1.0 + finalHighlight * headroomWeight * excessGain;
-                }
+                // Photo uses only its scene carrier. If the carrier failed, do not
+                // synthesize HDR from the encoded SDR or a legacy reference.
+                if(uRetune27001!=0)strengthRatio=1.0;
                 if(uAdaptive27034!=0){
-                    // Independent scene-linear HDR radiance, using the exact HDRNet
-                    // long-exposure solution already selected by the capture. The
-                    // SDR curve never participates in constructing the HDR target.
-                    // Average LOG gain over the physical map footprint, not one
-                    // center texel and not an all-pixel SHORT-confidence minimum.
-                    ivec2 dims=textureSize(uScene27034,0);
+                    // 27049: one monotonic display curve over the exact final SDR
+                    // luminance. The amplitude is calibrated ONCE from observed scene
+                    // radiance, not by pixelwise validity or exposure selection.
+                    // This preserves SDR ordering and chromaticity; zero gain at black,
+                    // smooth brightness pop, and the inherited physical 4x envelope.
+                    float peak27049=uHdrShoulder27042.z*uSceneExposure27035;
+                    float excess27049=(uHdrShoulder27042.w>0.5 && !isnan(peak27049) && !isinf(peak27049))
+                        ?max(peak27049-1.0,0.0):0.0;
+                    // Limit the HDR shoulder slope: retain shadow behavior, avoid
+                    // magnifying small encoded SDR steps in smooth bright surfaces.
+                    float peakEv27049=log2(1.0+1.5*(excess27049/(3.0+excess27049)));
+                    ivec2 dims=textureSize(uSdrTexture,0);
                     ivec2 first=clamp(ivec2(floor((vTexCoord-0.5/uMapSize27034)*vec2(dims)+0.0001)),ivec2(0),dims-1);
                     ivec2 last=clamp(ivec2(ceil((vTexCoord+0.5/uMapSize27034)*vec2(dims)-0.0001))-1,ivec2(0),dims-1);
                     float sumEv=0.0,count=0.0;
@@ -1327,34 +1400,13 @@ class GpuReferenceGainmapProducer : GainmapProducer {
                         for(int j=0;j<8;j++)for(int i=0;i<8;i++){
                             ivec2 at=first+ivec2(i,j);
                             if(any(greaterThan(at,last)))continue;
-                            vec4 scene=texelFetch(uScene27034,at,0);
                             vec3 base=srgbToLinear(texelFetch(uSdrTexture,at,0).rgb);
-                            float y=max(dot(base,LINEAR_SRGB_LUMA),0.0);
-                            float ratio=strengthRatio;
-                            uint evidence27036=packHalf2x16(vec2(scene.a,0.0))&65535u;
-                            uint sceneTag27038=evidence27036&61440u;
-                            bool finiteScene27038=(sceneTag27038==8192u||sceneTag27038==12288u) &&
-                                !any(isnan(scene))&&!any(isinf(scene));
-                            if(finiteScene27038){
-                                // Exactly the same observed scene as SDR, but an independent
-                                // HDR target from physical exposure. A censored observation
-                                // is not a recovered highlight. Never augment it with a second
-                                // competing legacy HDR target just because confidence changed.
-                                float sceneY=max(dot(scene.rgb,LINEAR_SRGB_LUMA),0.0)*uSceneExposure27035;
-                                // One scene-global continuous HDR white shoulder, never an
-                                // abrupt censor-mask boost. Preserve physical radiance below knee.
-                                if(uHdrShoulder27042.w>0.0){
-                                    float k=uHdrShoulder27042.x*uSceneExposure27035,w=uHdrShoulder27042.y*uSceneExposure27035,peak=uHdrShoulder27042.z*uSceneExposure27035;
-                                    if(sceneY>k){float t=clamp((sceneY-k)/(w-k),0.0,1.0);sceneY=k+(peak-k)*t*t*(3.0-2.0*t)+(w-k)*t*(1.0-t)*(1.0-t);}
-                                }
-                                float physical=clamp((sceneY+uOffset)/(y+uOffset),1.0,128.0);
-                                float toe=smoothstep(0.008,0.04,y);
-                                ratio=exp2(log2(physical)*toe*min(normalizedStrength,1.0));
-                            }
-                            sumEv+=log2(clamp(ratio,1.0,128.0));count+=1.0;
+                            float y=clamp(dot(base,LINEAR_SRGB_LUMA),0.0,1.0);
+                            sumEv+=peakEv27049*(3.0*y*y*y/(1.0+2.0*y*y))*min(normalizedStrength,1.0);
+                            count+=1.0;
                         }
-                        if(count>0.0)strengthRatio=exp2(sumEv/count);
                     }
+                    strengthRatio=exp2(count>0.0?sumEv/count:0.0);
                 }
                 if(isnan(strengthRatio)||isinf(strengthRatio))strengthRatio=1.0;
                 if(uMeasure27034!=0){fragColor=vec4(vec3(strengthRatio),1.0);return;}
@@ -1366,5 +1418,43 @@ class GpuReferenceGainmapProducer : GainmapProducer {
             }
         """.trimIndent()
 
+    }
+}
+
+internal object Iris27046HdrCurve {
+    private fun median(v: List<Float>): Double {
+        val s=v.sorted();val k=s.size/2
+        return if(s.size%2==0)(s[k-1].toDouble()+s[k].toDouble())*.5 else s[k].toDouble()
+    }
+    // Each input is (final SDR linear luminance, calibrated scene luminance, observed flag, 1).
+    fun fit(samples: FloatArray): FloatArray {
+        require(samples.size%4==0)
+        val ys=Array(24){ArrayList<Float>()};val es=Array(24){ArrayList<Float>()}
+        for(i in samples.indices step 4){
+            val y=samples[i];val x=samples[i+1]
+            if(samples[i+2]<.5f||!y.isFinite()||!x.isFinite()||x<0f||y<.02f||y>=.98f)continue
+            val k=((y.toDouble()-.02)/.04).toInt().coerceIn(0,23)
+            val target=4.0*x/(3.0+x)
+            val ev=(kotlin.math.ln((maxOf(target,y.toDouble())+.0001)/(y+.0001))/kotlin.math.ln(2.0)).coerceIn(0.0,2.0)
+            ys[k].add(y);es[k].add(ev.toFloat())
+        }
+        val bins=ys.indices.filter{ys[it].size>100}
+        // Insufficient physical evidence: unity rather than fabricate a bright island.
+        if(bins.size<3)return floatArrayOf(0f,1f)
+        val y=bins.map{median(ys[it])};val e=bins.map{median(es[it])}
+        var best=Double.POSITIVE_INFINITY;var amp=0.0;var power=1.0
+        for(j in 0..200){
+            val p=1.0+j*.01;val basis=y.map{java.lang.Math.pow(it,p)}
+            var lo=0.0;var hi=2.0
+            repeat(32){
+                val a=(lo+hi)*.5
+                val slope=basis.indices.sumOf { k -> val d=a*basis[k]-e[k];basis[k]*d/kotlin.math.sqrt(1.0+(d/.15)*(d/.15)) }
+                if(slope>0.0)hi=a else lo=a
+            }
+            val a=(lo+hi)*.5
+            val cost=basis.indices.sumOf { k -> val d=(a*basis[k]-e[k])/.15;kotlin.math.sqrt(1.0+d*d)-1.0 }
+            if(cost<best){best=cost;amp=a;power=p}
+        }
+        return floatArrayOf(amp.toFloat(),power.toFloat())
     }
 }

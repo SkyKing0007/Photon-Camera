@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import com.hinnka.mycamera.processor.experimentc.original129.processor.RawStackFrame
-import com.hinnka.mycamera.processor.experimentc.original129.processor.RawBurstFrameRole
 import android.opengl.EGL14
 import android.opengl.GLES30
 import android.opengl.GLES31
@@ -19,8 +18,6 @@ import java.io.File
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 
@@ -29,14 +26,20 @@ import kotlin.coroutines.CoroutineContext
  * No diagnostic failure changes the photograph. One reservation bounds scratch and worker load. */
 internal class Iris27024StageDump private constructor(
     private val context: Context, private val dir: File, private val path: String,
-    private val fullReplay27038:Boolean,
 ) {
-    private val maxReplayBytes27038=if(fullReplay27038)768L*1024*1024 else 128L*1024*1024
     private val manifest=ArrayList<String>()
     private var bytes=0L
-    private var replayRawBytes27036=0L
     private var sequence=0
-    private var finalReplayBytes27037=0L
+    private val stageHashes27070=HashMap<String,String>()
+    private var burst27070:com.hinnka.mycamera.processor.experimentc.Iris26975COriginalRawBurst?=null
+    private var characteristics27070:android.hardware.camera2.CameraCharacteristics?=null
+    private var orientation27070=0
+    private val rawEntries27070=JSONArray()
+    private var log27070=false
+    private var failure27070=false
+    fun bind27070(burst:com.hinnka.mycamera.processor.experimentc.Iris26975COriginalRawBurst, characteristics:android.hardware.camera2.CameraCharacteristics, orientation:Int){
+        check(burst27070==null);burst27070=burst;characteristics27070=characteristics;orientation27070=orientation
+    }
     private var graphSerial27037=0
     private var graph27037: ReplayGraph27037?=null
 
@@ -58,8 +61,8 @@ internal class Iris27024StageDump private constructor(
         val format=if(signed||unsigned)GLES30.GL_RGBA_INTEGER else GLES30.GL_RGBA
         val type=when {signed->GLES30.GL_INT;unsigned->GLES30.GL_UNSIGNED_INT;half->GLES30.GL_HALF_FLOAT;floating->GLES30.GL_FLOAT;else->GLES30.GL_UNSIGNED_BYTE}
         val bpp=when(type){GLES30.GL_HALF_FLOAT->8;GLES30.GL_UNSIGNED_BYTE->4;else->16}
-        val rw=if(expected)minOf(192,w) else w;val rh=if(expected)minOf(192,h) else h
-        val x=if(expected)(point.first*w-rw/2).toInt().coerceIn(0,w-rw) else 0;val y=if(expected)(point.second*h-rh/2).toInt().coerceIn(0,h-rh) else 0
+        val rw=w;val rh=h
+        val x=0;val y=0
         var name=key
         captureRegion(name,id,w,h,x,y,rw,rh,format,type,bpp,0,0,w,h,w,h,true)
         if(graphEntry27037(name)==null && half){
@@ -68,9 +71,9 @@ internal class Iris27024StageDump private constructor(
         check(graphEntry27037(name)!=null){"lossless graph raster unavailable: $name"}
         return JSONObject().put("key",name).put("x",x).put("y",y).put("w",rw).put("h",rh)
     }
-    internal fun graphWitnesses27037():List<Pair<Float,Float>> = (regions + listOf(.5f to .5f,.75f to .25f,.25f to .75f)).distinct().take(6)
+    internal fun graphWitnesses27037():List<Pair<Float,Float>> = listOf(.5f to .5f)
     internal fun graphExisting27037(key:String,info:IntArray):JSONObject? {
-        val name=listOf(key,"${key}_float32","${key}_uint32").firstOrNull{graphEntry27037(it)!=null}?:return null
+        val name=listOf(key,"${key}_float32","${key}_uint32","${key}_expanded").firstOrNull{graphEntry27037(it)!=null}?:return null
         val layout=checkNotNull(graphEntry27037(name)).substringAfterLast('\t')
         val w=info[0];val h=info[1]
         if(!layout.startsWith("GL ROI ${w}x$h x=0 y=0 texture=${w}x$h "))return null
@@ -78,7 +81,7 @@ internal class Iris27024StageDump private constructor(
         return JSONObject().put("key",name).put("x",0).put("y",0).put("w",w).put("h",h)
     }
     private fun beginReplayGraph27037(label:String,aliases:Map<Int,String>):ReplayGraph27037? {
-        if(!fullReplay27038||graph27037!=null)return null
+        if(graph27037!=null)return null
         // A graph is diagnostic-only and has the same capture-local lifetime.
         return ReplayGraph27037(this,"graph27037_${++graphSerial27037}_$label",aliases).also{graph27037=it}
     }
@@ -93,110 +96,39 @@ internal class Iris27024StageDump private constructor(
     }
     internal fun publishGraph27037(name:String,value:String){text(name,value,finalReplay=true)}
 
-    private var finalRegions27037=listOf(.25f to .25f,.75f to .25f,.5f to .5f,.25f to .75f,.75f to .75f)
     private val gainTableWitnesses=java.util.IdentityHashMap<DngProfileGainTableMap,String>()
     private var handedOff=false
-    // Normalized sensor-coordinate diagnostic regions. Exact rectangular readbacks
-    // (not resized images), plus whole-frame low-resolution confidence/flow maps.
-    private var regions=listOf(0.5f to 0.5f,0.25f to 0.25f,0.75f to 0.75f)
-    fun referenceRegions(source:ByteBuffer,w:Int,h:Int,white:Int,originX:Int=0,originY:Int=0,spanW:Int=w,spanH:Int=h){
-        try{
-            if(w<=0||h<=0||white<=0||originX<0||originY<0||spanW<2||spanH<2||originX+spanW>w||originY+spanH>h)return
-            val b=source.duplicate().order(ByteOrder.nativeOrder());val start=b.position()
-            if(w.toLong()*h*2!=b.remaining().toLong())return
-            val candidates=ArrayList<Triple<Int,Float,Float>>()
-            // One high-end and one low-end witness in each of 8x6 spatial bins.
-            // Step by complete CFA quads; the median of four rejects isolated hot pixels.
-            var dark=Int.MAX_VALUE;var darkPoint=0.5f to 0.5f
-            for(by in 0 until 6)for(bx in 0 until 8){
-                var best=-1;var px=0;var py=0
-                val x0=(bx*spanW/8) and -2;val y0=(by*spanH/6) and -2
-                val x1=minOf(spanW-1,(bx+1)*spanW/8);val y1=minOf(spanH-1,(by+1)*spanH/6)
-                for(y in y0 until y1 step 16)for(x in x0 until x1 step 16){
-                    val i=start+2*((originY+y)*w+originX+x);val a=b.getShort(i).toInt() and 65535;val c=b.getShort(i+2).toInt() and 65535
-                    val d=b.getShort(i+2*w).toInt() and 65535;val e=b.getShort(i+2*w+2).toInt() and 65535
-                    val peak=maxOf(minOf(a,c),minOf(d,e),minOf(a,d),minOf(c,e))
-                    if(peak>best){best=peak;px=x;py=y}
-                    val mean=(a+c+d+e)/4
-                    if(mean<dark){dark=mean;darkPoint=(x+1f)/spanW to (y+1f)/spanH}
-                }
-                if(best>=0)candidates.add(Triple(best,(px+1f)/spanW,(py+1f)/spanH))
-            }
-            val selected=ArrayList<Pair<Float,Float>>()
-            for(v in candidates.sortedByDescending{it.first}){
-                if(selected.size>=2)break
-                val q=v.second to v.third
-                if(selected.none{kotlin.math.abs(it.first-q.first)<0.07f&&kotlin.math.abs(it.second-q.second)<0.07f})selected.add(q)
-            }
-            selected.add(darkPoint);selected.add(0.5f to 0.5f)
-            regions=selected.distinct()
-            text("diagnostic_regions","sensor ${w}x$h selectedCrop=$originX,$originY,$spanW,$spanH white=$white exact ROI centers=${regions.joinToString()} ; rendering geometry in each entry, orientation may differ from final rotated JPEG")
-        }catch(e:Exception){manifest.add("SKIPPED\treference_regions\t${e.message}")}
-    }
-    fun rawRegions(name:String,source:ByteBuffer,w:Int,h:Int,layout:String,originX:Int=0,originY:Int=0,spanW:Int=w,spanH:Int=h){
-        val b=source.duplicate().order(ByteOrder.nativeOrder());val start=b.position()
-        if(w<2||h<2||w.toLong()*h*2!=b.remaining().toLong()){
-            manifest.add("SKIPPED\t$name\tRAW layout mismatch");return
-        }
-        require(originX>=0&&originY>=0&&spanW>=2&&spanH>=2&&originX+spanW<=w&&originY+spanH<=h)
-        val rw=minOf(spanW,192) and -2;val rh=minOf(spanH,192) and -2
-        for((i,q) in regions.withIndex()){
-            val x=originX+(((q.first*spanW-rw/2).toInt().coerceIn(0,spanW-rw)) and -2)
-            val y=originY+(((q.second*spanH-rh/2).toInt().coerceIn(0,spanH-rh)) and -2)
-            stage("${name}_roi$i",rw.toLong()*rh*2,"RAW16 native packed ROI x=$x y=$y ${rw}x$rh full=${w}x$h $layout"){out->
-                val row=ByteArray(rw*2)
-                for(j in 0 until rh){b.position(start+2*((y+j)*w+x));b.get(row);out.write(row)}
-            }
-        }
-    }
-    /** Capture the exact selected RAW reference and auxiliary inputs before any consumer closes them.
-     * Full RAW replay data is opt-in only, bounded separately from the existing stage budget.
-     * A complete group is requested only if it fits; actual write failures are marked explicitly. */
+    private val names27070=HashSet<String>()
+    private var totalNormals27070=0
+    private var totalAux27070=0
     fun selectedRaw27036(frames:List<RawStackFrame>,bounds:Rect,white:Int){
         try {
-            val ref=frames.first();require(ref.role==RawBurstFrameRole.NORMAL)
-            val short=frames.filter{it.role==RawBurstFrameRole.HIGHLIGHT_SHORT||it.role==RawBurstFrameRole.HDR_SHORT}.minByOrNull{it.exposureProduct}
-            val long=frames.filter{it.role==RawBurstFrameRole.SHADOW_LONG||it.role==RawBurstFrameRole.HDR_LONG}.maxByOrNull{it.exposureProduct}
-            val selected=listOfNotNull(ref,short,long)
-            require(bounds.left>=0&&bounds.top>=0&&bounds.width()>=2&&bounds.height()>=2)
-            text("selected_reference27036","frame=${ref.frameNumber} timestamp=${ref.sensorTimestampNs} sourceBounds=${bounds.left},${bounds.top},${bounds.width()},${bounds.height()} exportedFrames=${selected.size} inputFrames=${frames.size} short=${short?.frameNumber} long=${long?.frameNumber}; smallest SHORT and largest LONG exposureProduct; delivered not necessarily accepted")
-            val total=selected.sumOf{it.image.width.toLong()*it.image.height*2}
-            val full=total<=maxReplayBytes27038-FINAL_REPLAY_RESERVE27037-replayRawBytes27036&&dir.usableSpace>=total+MAX_BYTES+RESERVE_BYTES
-            var complete=full
+            check(rawEntries27070.length()==0)
+            val burst=checkNotNull(burst27070);val ch=checkNotNull(characteristics27070)
+            val reference=burst.frames.single{it.metadata.sensorTimestampNs==frames.first().sensorTimestampNs}
+            val normals=burst.frames.sortedBy{it.metadata.sensorTimestampNs}
+            totalNormals27070=normals.size;totalAux27070=burst.auxiliaryFrames27020.size
+            val selected=(listOf(reference,normals.first(),normals.last()).distinct()+normals).distinct().take(3)+burst.auxiliaryFrames27020
+            check(selected.size<=8)
             for((i,f) in selected.withIndex()){
-                val image=f.image;val p=image.planes.single();val b=p.buffer.duplicate().order(ByteOrder.nativeOrder());val start=b.position()
-                val w=image.width;val h=image.height;val rowBytes=Math.multiplyExact(w,2)
-                val name="selected_raw_${i}_${f.frameNumber}"
-                if(bounds.right>w||bounds.bottom>h||p.pixelStride!=2||p.rowStride<rowBytes||p.rowStride.toLong()*(h-1)+rowBytes>b.remaining().toLong()){
-                    complete=false;manifest.add("SKIPPED\t$name\tunsupported RAW plane geometry");continue
-                }
-                val layout="role=${f.role} timestamp=${f.sensorTimestampNs} ssNs=${f.exposureTimeNs} iso=${f.sensitivityIso} exposureProduct=${f.exposureProduct} sourceBounds=${bounds.left},${bounds.top},${bounds.width()},${bounds.height()} black=${f.dynamicBlackLevelByCfaPosition?.contentToString()} noise=${f.channelNoiseProfile?.contentToString()} sourceRowStride=${p.rowStride}"
-                if(p.rowStride==rowBytes&&b.remaining().toLong()==w.toLong()*h*2){
-                    if(i==0)referenceRegions(b,w,h,white,bounds.left,bounds.top,bounds.width(),bounds.height())
-                    rawRegions(name,b,w,h,layout,bounds.left,bounds.top,bounds.width(),bounds.height())
-                }
-                if(full){
-                    val before=replayRawBytes27036
-                    stage("${name}_full",w.toLong()*h*2,"RAW16 native packed full=${w}x$h $layout",replayRaw27036=true){out->
-                        val row=ByteArray(rowBytes)
-                        for(y in 0 until h){b.position(start+y*p.rowStride);b.get(row);out.write(row)}
-                    }
-                    if(replayRawBytes27036-before!=w.toLong()*h*2)complete=false
-                }
+                rawEntries27070.put(Iris27070RawWitness.stage(dir,i,f,ch,orientation27070, f===reference))
             }
-            text("selected_raw_replay_status27036","fullRawGroupComplete=${complete&&short!=null&&long!=null} allAvailableExported=$complete frames=${selected.size} missingShort=${short==null} missingLong=${long==null} totalBytes=$total capBytes=${maxReplayBytes27038-FINAL_REPLAY_RESERVE27037}; not the complete temporal burst")
-        }catch(e:Exception){manifest.add("SKIPPED\tselected_raw27036\t${e.message}")}
-        catch(e:OutOfMemoryError){manifest.add("SKIPPED\tselected_raw27036\tmemory limit")}
+            text("selected_reference27036","reference=${reference.metadata.sensorTimestampNs} sourceBounds=$bounds white=$white normal=${minOf(3,normals.size)}/${normals.size} auxiliary=${burst.auxiliaryFrames27020.size}")
+        }catch(e:Exception){failure27070=true;manifest.add("SKIPPED\tselected_raw27036\t${e.message}")}
+        catch(e:OutOfMemoryError){failure27070=true;manifest.add("SKIPPED\tselected_raw27036\tmemory limit")}
+        finally{burst27070=null;characteristics27070=null}
     }
     fun coroutineContext():CoroutineContext = active.asContextElement(this)+DngCaptureDiagnostics.context(dir.name)
-    private fun stage(name:String, size:Long, layout:String, replayRaw27036:Boolean=false, finalReplay27037:Boolean=false, writer:(OutputStream)->Unit) {
+    private fun stage(name:String, size:Long, layout:String, replayRaw27036:Boolean=false, finalReplay27037:Boolean=false, rawWitness27058:Boolean=false, writer:(OutputStream)->Unit) {
         val filename="%04d_%s.bin".format(java.util.Locale.ROOT,++sequence,name.replace(Regex("[^A-Za-z0-9_.-]"),"_"))
         val file=File(dir,filename)
         try {
-            check(size>=0 && (if(finalReplay27037)finalReplayBytes27037+size<=FINAL_REPLAY_RESERVE27037 else if(replayRaw27036)replayRawBytes27036+size<=maxReplayBytes27038-FINAL_REPLAY_RESERVE27037 else bytes+size<=MAX_BYTES-(if(layout=="UTF-8"||name=="capture_log")0L else 1024L*1024)) && dir.usableSpace>=size+RESERVE_BYTES) { "scratch limit" }
-            file.outputStream().buffered(256*1024).use(writer)
+            check(size>=0 && bytes+size<=MAX_BYTES && dir.usableSpace>=size+RESERVE_BYTES) { "scratch limit" }
+            val digest=java.security.MessageDigest.getInstance("SHA-256")
+            file.outputStream().use{fs->val out=java.security.DigestOutputStream(fs,digest).buffered(256*1024);writer(out);out.flush()}
+            stageHashes27070[filename]=digest.digest().joinToString(""){"%02x".format(it)}
             check(file.length()==size) { "incomplete stage" }
-            if(finalReplay27037)finalReplayBytes27037+=size else if(replayRaw27036)replayRawBytes27036+=size else bytes+=size;manifest.add("$filename	$size	$layout")
+            bytes+=size;manifest.add("$filename\t$size\t$layout")
         }catch(e:Exception){file.delete();manifest.add("SKIPPED	$name	${e.message}")}
         catch(e:OutOfMemoryError){file.delete();manifest.add("SKIPPED	$name	memory limit")}
     }
@@ -215,140 +147,53 @@ internal class Iris27024StageDump private constructor(
         }
     }
     fun bitmap(name:String,value:Bitmap){
-        if(name!="exact_pre_jpeg_sdr" && name!="gainmap_before_watermark")return
-        // Full gain-map if small. The final SDR bitmap is already 8-bit; retain exact
-        // pixels from bounded crops, avoiding a full-frame copy/extra encoding.
-        if(value.byteCount<=2*1024*1024){
-            stage(name,value.byteCount.toLong(),"bitmap ${value.config} ${value.width}x${value.height} rowBytes=${value.rowBytes} native=${ByteOrder.nativeOrder()} colorSpace=${value.colorSpace}"){out->
-                val b=ByteBuffer.allocate(value.byteCount);value.copyPixelsToBuffer(b);out.write(b.array())
-            };return
-        }
-        if(value.config!=Bitmap.Config.ARGB_8888){manifest.add("SKIPPED\t$name\tfull bitmap exceeds diagnostic limit; exact GPU stages retained");return}
-        val size=minOf(192,value.width,value.height);if(size<=0)return
-        // For final rotated/cropped raster, use fixed distributed output coordinates.
-        val points=listOf(0.15f to 0.15f,0.85f to 0.15f,0.5f to 0.5f,0.15f to 0.85f,0.85f to 0.85f)
-        for((i,q) in points.withIndex()){
-            val x=(q.first*value.width-size/2).toInt().coerceIn(0,value.width-size)
-            val y=(q.second*value.height-size/2).toInt().coerceIn(0,value.height-size)
-            stage("${name}_roi$i",size.toLong()*size*4,"ARGB8888 integer LE exact ROI x=$x y=$y ${size}x$size full=${value.width}x${value.height} top-down"){out->
-                val pix=IntArray(size*size);value.getPixels(pix,0,size,x,y,size,size)
-                val b=ByteBuffer.allocate(pix.size*4).order(ByteOrder.LITTLE_ENDIAN);b.asIntBuffer().put(pix);out.write(b.array())
+        if(name !in setOf("renderer_sdr","renderer_hdr_reference","aligned_hdr_reference","exact_pre_jpeg_sdr","gainmap_before_watermark","final_gainmap"))return
+        val w=value.width;val h=value.height
+        if(value.config==Bitmap.Config.ARGB_8888){
+            stage(name,w.toLong()*h*4L,"ARGB8888 integer LE exact full ${w}x$h top-down colorSpace=${value.colorSpace}"){out->
+                val rows=minOf(64,h,maxOf(1,1048576/maxOf(1,w)))
+                val pixels=IntArray(w*rows);val b=ByteBuffer.allocate(pixels.size*4).order(ByteOrder.LITTLE_ENDIAN)
+                for(y in 0 until h step rows){val count=minOf(rows,h-y);value.getPixels(pixels,0,w,0,y,w,count);b.clear();b.asIntBuffer().put(pixels,0,w*count);out.write(b.array(),0,w*count*4)}
             }
+        }else stage(name,value.byteCount.toLong(),"bitmap ${value.config} ${w}x$h rowBytes=${value.rowBytes} native=${ByteOrder.nativeOrder()} colorSpace=${value.colorSpace}"){out->
+            check(value.byteCount<=64*1024*1024){"non-ARGB diagnostic bitmap memory limit"};val b=ByteBuffer.allocate(value.byteCount);value.copyPixelsToBuffer(b);out.write(b.array())
         }
     }
-    fun file(name:String,value:File)=stage(name,value.length(),"original file bytes"){out->value.inputStream().use{it.copyTo(out)}}
+    fun file(name:String,value:File){
+        if(name!="final_jpeg_r.jpg"){stage(name,value.length(),"original file bytes"){out->value.inputStream().use{it.copyTo(out)}};return}
+        try{File(dir,"output.jpg").outputStream().use{out->value.inputStream().use{it.copyTo(out)};out.fd.sync()};check(File(dir,"output.jpg").length()==value.length())}
+        catch(e:Exception){failure27070=true;manifest.add("SKIPPED\toutput.jpg\t${e.message}")}catch(e:OutOfMemoryError){failure27070=true}
+    }
+    fun recordLog27070(){
+        try { val log=DngCaptureDiagnostics.makerNote(extraFacts=emptyMap()).toString(Charsets.UTF_8).substringAfter('\u0000');check(JSONObject(log).getString("captureId")==dir.name);File(dir,"diagnostics.txt").outputStream().use{it.write(log.toByteArray());it.fd.sync()};log27070=true }
+        catch(e:Exception){failure27070=true}catch(e:OutOfMemoryError){failure27070=true}
+    }
     fun gainTable(name:String,map:DngProfileGainTableMap?){
         if(map==null || !map.isValid)return
         try{
             val previous=gainTableWitnesses[map]
             if(previous!=null){manifest.add("REUSED\t$name\t$previous");return}
             gainTableWitnesses[map]=name
-            val points=linkedSetOf<Int>()
-            for(q in regions){
-                val x=((q.first-map.mapOriginH)/map.mapSpacingH).coerceIn(0.0,(map.mapPointsH-1).toDouble()).toInt()
-                val y=((q.second-map.mapOriginV)/map.mapSpacingV).coerceIn(0.0,(map.mapPointsV-1).toDouble()).toInt()
-                for(j in y..minOf(y+1,map.mapPointsV-1))for(i in x..minOf(x+1,map.mapPointsH-1))points.add(j*map.mapPointsH+i)
-            }
-            text("${name}_geometry","PGTM geometry; full table attempted separately; V=${map.mapPointsV} H=${map.mapPointsH} N=${map.mapPointsN} origin=${map.mapOriginH},${map.mapOriginV} spacing=${map.mapSpacingH},${map.mapSpacingV} weights=${map.mapInputWeights.contentToString()} gamma=${map.gamma} sourceTag=${map.sourceTag} rows=${points.joinToString()}")
+            text("${name}_geometry","PGTM geometry V=${map.mapPointsV} H=${map.mapPointsH} N=${map.mapPointsN} origin=${map.mapOriginH},${map.mapOriginV} spacing=${map.mapSpacingH},${map.mapSpacingV} weights=${map.mapInputWeights.contentToString()} gamma=${map.gamma} sourceTag=${map.sourceTag}")
             floats("${name}_full_knots",map.gains,"PGTM float32 LE full exact knot values V=${map.mapPointsV} H=${map.mapPointsH} N=${map.mapPointsN}",replay=true)
-            for(row in points)floats("${name}_row$row",map.gains.copyOfRange(row*map.mapPointsN,(row+1)*map.mapPointsN),"PGTM float32 LE exact knot values row=$row N=${map.mapPointsN}")
         }
         catch(e:Exception){manifest.add("SKIPPED	$name	${e.message}")}
         catch(e:OutOfMemoryError){manifest.add("SKIPPED	$name	memory limit")}
     }
     fun capture(name:String,texture:Int,width:Int,height:Int,format:Int=GLES30.GL_RGBA,type:Int=GLES30.GL_HALF_FLOAT,bpp:Int=8,
                 originX:Int=0,originY:Int=0,spanW:Int=width,spanH:Int=height,fullW:Int=width,fullH:Int=height){
-        if(texture==0 || width<=0 || height<=0)return
-        val auxMap=name.startsWith("aux_") && (name.endsWith("_flow")||name.endsWith("_support")||name.endsWith("_short_observation")||name.endsWith("_accepted_weight")||name.endsWith("_quarantined_weight"))
-        val stageRaster=name in setOf("normal_gain_scene","normal_only_color27036","normal_only_gb27036","gain_accum_color27036","gain_accum_gb27036","short_scene","aux_evidence","short_accum_color27037","short_accum_gb27037","reference_extracted27037","combine_coverage27037","01_resolved","02_denoised","03_chroma_cleanup","04_post_auxiliary_resolve","short_resolved_feathered_rgba") ||
-            name=="after_sharpen"||name.startsWith("after_sharpen_tile_")||name.startsWith("profile_rgb_before_pgtm_")||name.startsWith("pgtm_adobe_fused_")||name.startsWith("encoded_before_sharpen_")||name.startsWith("sdr_adjusted_")
-        if(!auxMap&&!stageRaster&&name!="normal_coverage")return
-        if(width.toLong()*height*bpp<=(if(auxMap&&name.endsWith("_flow"))1024L*1024 else 256L*1024) && (auxMap||name=="normal_coverage")){
-            captureRegion(name,texture,width,height,0,0,width,height,format,type,bpp,originX,originY,spanW,spanH,fullW,fullH);return
-        }
-        val rw=minOf(192,width);val rh=minOf(192,height)
-        val points=regions.mapNotNull{q->
-            val gx=q.first*fullW;val gy=q.second*fullH
-            if(gx<originX||gy<originY||gx>=originX+spanW||gy>=originY+spanH)null
-            else ((gx-originX)*width/maxOf(1,spanW)-rw/2).toInt().coerceIn(0,width-rw) to
-                 ((gy-originY)*height/maxOf(1,spanH)-rh/2).toInt().coerceIn(0,height-rh)
-        }.distinct()
-        // Some tiles contain no selected region; do not read large duplicate rasters.
-        for((i,q) in points.withIndex())captureRegion("${name}_roi$i",texture,width,height,q.first,q.second,rw,rh,format,type,bpp,originX,originY,spanW,spanH,fullW,fullH)
-    }
-    // The bytes are the actual texture values, not a synthetic Bayer DNG. For GL
-    // implementations that reject native half readback use lossless float32 expansion.
-    fun replayRaster27037(name:String,texture:Int,width:Int,height:Int,format:Int=GLES30.GL_RGBA,type:Int=GLES30.GL_HALF_FLOAT,bpp:Int=8){
-        if(texture==0||width<=0||height<=0){manifest.add("SKIPPED\t$name\tmissing texture");return}
-        if(!fullReplay27038){
-            replayCombinePatch27037(name,texture,width,height,width,height,1,format,type,bpp)
-            manifest.add("SKIPPED\t$name\tcompact mode: matching lossless ROIs instead of full raster")
-            return
-        }
-        val before=replayRawBytes27036
-        captureRegion(name,texture,width,height,0,0,width,height,format,type,bpp,0,0,width,height,width,height,true)
-        if(before==replayRawBytes27036 && type==GLES30.GL_HALF_FLOAT){
-            captureRegion("${name}_float32",texture,width,height,0,0,width,height,GLES30.GL_RGBA,GLES30.GL_FLOAT,16,0,0,width,height,width,height,true)
-        }else if(before==replayRawBytes27036 && type==GLES30.GL_UNSIGNED_SHORT){
-            captureRegion("${name}_uint32",texture,width,height,0,0,width,height,GLES30.GL_RGBA_INTEGER,GLES30.GL_UNSIGNED_INT,16,0,0,width,height,width,height,true)
+        if(texture==0||width<=0||height<=0)return
+        val before=bytes;val mark=manifest.size
+        captureRegion(name,texture,width,height,0,0,width,height,format,type,bpp,originX,originY,spanW,spanH,fullW,fullH)
+        if(before==bytes){
+            val fallback=when(type){GLES30.GL_HALF_FLOAT->Triple(GLES30.GL_RGBA,GLES30.GL_FLOAT,16);GLES30.GL_UNSIGNED_SHORT->Triple(GLES30.GL_RGBA_INTEGER,GLES30.GL_UNSIGNED_INT,16);GLES30.GL_UNSIGNED_BYTE->Triple(GLES30.GL_RGBA,GLES30.GL_UNSIGNED_BYTE,4);else->null}
+            if(fallback!=null){captureRegion("${name}_expanded",texture,width,height,0,0,width,height,fallback.first,fallback.second,fallback.third,originX,originY,spanW,spanH,fullW,fullH);if(bytes>before)manifest.removeAt(mark)}
         }
     }
-    // All combine inputs use the same sensor-space region, on exact 4-pixel
-    // boundaries. A replay compares the inner region, not cropped filter edges.
-    fun replayCombinePatch27037(name:String,texture:Int,w:Int,h:Int,fullW:Int,fullH:Int,divisor:Int,
-                                format:Int=GLES30.GL_RGBA,type:Int=GLES30.GL_HALF_FLOAT,bpp:Int=8){
-        if(texture==0||fullW%4!=0||fullH%4!=0||fullW<192||fullH<192||w!=fullW/divisor||h!=fullH/divisor){
-            manifest.add("SKIPPED\t$name\tunsupported paired replay geometry");return
-        }
-        for((i,q) in regions.withIndex()){
-            val x=((q.first*fullW-96).toInt().coerceIn(0,fullW-192)/4*4)/divisor
-            val y=((q.second*fullH-96).toInt().coerceIn(0,fullH-192)/4*4)/divisor
-            val size=192/divisor;val key="${name}_pair$i";val before=replayRawBytes27036
-            captureRegion(key,texture,w,h,x,y,size,size,format,type,bpp,0,0,fullW,fullH,fullW,fullH,true)
-            if(before==replayRawBytes27036 && type==GLES30.GL_HALF_FLOAT)
-                captureRegion("${key}_float32",texture,w,h,x,y,size,size,GLES30.GL_RGBA,GLES30.GL_FLOAT,16,0,0,fullW,fullH,fullW,fullH,true)
-            else if(before==replayRawBytes27036 && type==GLES30.GL_UNSIGNED_SHORT && format==GLES30.GL_RGBA_INTEGER)
-                captureRegion("${key}_uint32",texture,w,h,x,y,size,size,GLES30.GL_RGBA_INTEGER,GLES30.GL_UNSIGNED_INT,16,0,0,fullW,fullH,fullW,fullH,true)
-            else if(before==replayRawBytes27036 && type==GLES30.GL_UNSIGNED_BYTE && format!=GLES30.GL_RGBA)
-                captureRegion("${key}_rgba8",texture,w,h,x,y,size,size,GLES30.GL_RGBA,GLES30.GL_UNSIGNED_BYTE,4,0,0,fullW,fullH,fullW,fullH,true)
-        }
-    }
-    // Final output is already rotated. Choose additional bright/clipping witnesses
-    // directly in the final probe's coordinate system. Do not infer RAW coordinates.
-    fun selectFinalToneRegions27037(data:FloatArray,grid:Int){
-        if(grid<=0||data.size!=grid*grid*4)return
-        val chosen=ArrayList<Pair<Float,Float>>()
-        for(by in 0 until 2)for(bx in 0 until 2){
-            var best=-1;var score=-1f
-            for(y in by*grid/2 until (by+1)*grid/2)for(x in bx*grid/2 until (bx+1)*grid/2){
-                val i=(y*grid+x)*4;val c=data[i+1];val p=data[i+2];val f=data[i+3]
-                if(!c.isFinite()||!p.isFinite()||!f.isFinite()||c !in 0f..1f||p !in 0f..1f)continue
-                val priority=maxOf(c,p)*(.5f+.5f*f.coerceIn(0f,1f))
-                if(priority>score){score=priority;best=y*grid+x}
-            }
-            if(best>=0)chosen.add((best%grid+.5f)/grid to (best/grid+.5f)/grid)
-        }
-        finalRegions27037=(chosen+finalRegions27037).distinct().take(9)
-    }
-    fun replayFinalTonePatches27037(name:String,texture:Int,w:Int,h:Int,type:Int=GLES30.GL_HALF_FLOAT,bpp:Int=8){
-        replayFinalPatches27037(name,texture,w,h,type,bpp,finalRegions27037)
-    }
-    fun replayFinalGainPatches27037(name:String,texture:Int,w:Int,h:Int,type:Int,bpp:Int){
-        // The gain map shader's native output is vertically reversed relative to
-        // the top-down SDR readback. The cached ratio and its encoder share GL coords.
-        replayFinalPatches27037(name,texture,w,h,type,bpp,finalRegions27037.map{it.first to (1f-it.second)})
-    }
-    private fun replayFinalPatches27037(name:String,texture:Int,w:Int,h:Int,type:Int,bpp:Int,points:List<Pair<Float,Float>>){
-        if(texture==0||w<=0||h<=0)return
-        val rw=minOf(192,w);val rh=minOf(192,h)
-        for((i,q) in points.withIndex()){
-            val x=(q.first*w-rw/2).toInt().coerceIn(0,w-rw);val y=(q.second*h-rh/2).toInt().coerceIn(0,h-rh)
-            val key="${name}_final_pair$i";val before=finalReplayBytes27037
-            captureRegion(key,texture,w,h,x,y,rw,rh,GLES30.GL_RGBA,type,bpp,0,0,w,h,w,h,finalReplay27037=true)
-            if(before==finalReplayBytes27037&&type==GLES30.GL_HALF_FLOAT)
-                captureRegion("${key}_float32",texture,w,h,x,y,rw,rh,GLES30.GL_RGBA,GLES30.GL_FLOAT,16,0,0,w,h,w,h,finalReplay27037=true)
-        }
-    }
+    fun replayRaster27037(name:String,texture:Int,width:Int,height:Int,format:Int=GLES30.GL_RGBA,type:Int=GLES30.GL_HALF_FLOAT,bpp:Int=8)=capture(name,texture,width,height,format,type,bpp)
+    fun replayCombinePatch27037(name:String,texture:Int,w:Int,h:Int,fullW:Int,fullH:Int,divisor:Int,format:Int=GLES30.GL_RGBA,type:Int=GLES30.GL_HALF_FLOAT,bpp:Int=8)=capture(name,texture,w,h,format,type,bpp,0,0,fullW,fullH,fullW,fullH)
+    fun replayFinalTonePatches27037(name:String,texture:Int,w:Int,h:Int,type:Int=GLES30.GL_HALF_FLOAT,bpp:Int=8)=capture(name,texture,w,h,GLES30.GL_RGBA,type,bpp)
+    fun replayFinalGainPatches27037(name:String,texture:Int,w:Int,h:Int,type:Int,bpp:Int)=capture(name,texture,w,h,GLES30.GL_RGBA,type,bpp)
     private fun captureRegion(name:String,texture:Int,fullTextureW:Int,fullTextureH:Int,x:Int,y:Int,width:Int,height:Int,format:Int,type:Int,bpp:Int,
                               originX:Int,originY:Int,spanW:Int,spanH:Int,fullW:Int,fullH:Int,replay:Boolean=false,finalReplay27037:Boolean=false){
         stage(name,width.toLong()*height*bpp,"GL ROI ${width}x${height} x=$x y=$y texture=${fullTextureW}x$fullTextureH span=$spanW,$spanH origin=$originX,$originY full=${fullW}x$fullH format=$format type=$type bpp=$bpp bottom-up native=${ByteOrder.nativeOrder()}",replayRaw27036=replay,finalReplay27037=finalReplay27037){out->
@@ -364,7 +209,7 @@ internal class Iris27024StageDump private constructor(
                 GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER,0)
                 GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT,1)
                 for(i in 3 until names.size)GLES30.glPixelStorei(names[i],0)
-                val rows=minOf(128,height,maxOf(1,(4*1024*1024)/(width*bpp)));val b=ByteBuffer.allocateDirect(width*rows*bpp).order(ByteOrder.nativeOrder());val chunk=ByteArray(b.capacity())
+                val rows=minOf(512,height,maxOf(1,(16*1024*1024)/(width*bpp)));val b=ByteBuffer.allocateDirect(width*rows*bpp).order(ByteOrder.nativeOrder());val chunk=ByteArray(b.capacity())
                 for(row in 0 until height step rows){val count=minOf(rows,height-row);val n=width*count*bpp;b.clear();GLES30.glReadPixels(x,y+row,width,count,format,type,b)
                     val error=GLES30.glGetError();check(error==GLES30.GL_NO_ERROR){"read error 0x${error.toString(16)}"};b.position(0);b.get(chunk,0,n);out.write(chunk,0,n)}
             }finally{
@@ -374,47 +219,92 @@ internal class Iris27024StageDump private constructor(
         // Context loss is a genuine renderer failure, not a diagnostic storage failure.
         if(EGL14.eglGetCurrentContext()==EGL14.EGL_NO_CONTEXT)error("diagnostic GL context lost")
     }
-    fun ingressFailure27041(failure:Throwable){
-        if(handedOff)return
-        try { text("ingress_failure27041",failure.stackTraceToString()) }
-        catch (_:Exception) { } catch (_:OutOfMemoryError) { }
-        finish("${failure.javaClass.simpleName}: ${failure.message}")
-    }
+    fun ingressFailure27041(failure:Throwable){failure27070=true}
     fun finish(failure27039:String?=null){
+        // Rendering failures can never create a ready archive. Only the shutter terminal
+        // calls commitPublished27070 after its cancellation and private-workspace checks.
+        if(failure27039!=null)failure27070=true
+    }
+    fun commitPublished27070(uri:android.net.Uri,displayName:String){
         if(handedOff)return
         try{
-            val outcome27039=if(failure27039==null) "JPEG_PUBLISHED" else "CAPTURE_FAILED"
-            val reason27039=failure27039?.replace('\n',' ')?.replace('\r',' ')?.take(8192) ?: "none"
-            buffer("capture_log",ByteBuffer.wrap(DngCaptureDiagnostics.makerNote(extraFacts = emptyMap())),"Photon capture log")
-            File(dir,"manifest.txt").writeText("schema=27037-wip-v1\nmode=${if(fullReplay27038) "full" else "compact"}\nresult=$outcome27039\nfailure=$reason27039\nthree original RAW16 witnesses when delivered; compact: matched native lossless ROIs, full: native GPU rasters/graphs subject to scratch cap; PGTM and metadata; not complete temporal burst; missing stages explicitly marked\nentries: filename,bytes,layout\n"+manifest.joinToString("\n"))
-            // Commit only terminal captures: either verified JPEG publication or explicitly failed processing.
-            // The service can recover this marker after a process restart.
-            val marker=File(dir,".ready.tmp")
-            marker.outputStream().use{it.write(dir.name.toByteArray(Charsets.UTF_8));it.fd.sync()}
-            check(marker.renameTo(File(dir,".ready"))){"diagnostic ready marker"}
-            handedOff=true
-            finishStaging(dir.name)
-            if(!Iris27030DiagnosticArchiveService.request(context,dir.name)){
-                noteArchiveFailure(context,dir.name,"service start after terminal capture failed")
-                release(dir.name)
+            check(gate.capturing(dir.name)&&!failure27070&&rawEntries27070.length() in 1..8&&log27070&&File(dir,"output.jpg").length()>0){"incomplete diagnostic capture"}
+            check(totalNormals27070>0&&totalAux27070 in 0..5&&rawEntries27070.length()==minOf(3,totalNormals27070)+totalAux27070){"RAW witness coverage mismatch"}
+            val jpegHash=Iris27070ArchiveIntegrity.sha256(File(dir,"output.jpg"))
+            val column=android.provider.MediaStore.MediaColumns.DISPLAY_NAME
+            val actualName=context.contentResolver.query(uri,arrayOf(column),null,null,null)?.use{c->check(c.moveToFirst());c.getString(0)}
+            check(actualName==displayName){"published JPEG filename mismatch"}
+            check(checkNotNull(context.contentResolver.openInputStream(uri)).use{Iris27070ArchiveIntegrity.sha256(it){}}==jpegHash){"published JPEG bytes differ from this capture"}
+            val entries=JSONArray();var offset=0L
+            val unique=HashMap<Pair<Long,String>,Pair<String,Long>>()
+            for(line in manifest){val parts=line.split('\t',limit=3);if(parts[0]=="SKIPPED"||parts[0]=="REUSED")continue
+                val file=File(dir,parts[0]);val size=parts[1].toLong();check(file.length()==size&&names27070.add(file.name))
+                val hash=checkNotNull(stageHashes27070[file.name]);val key=size to hash
+                val prior=unique[key]
+                val entry=JSONObject().put("name",file.name).put("offset",prior?.second?:offset).put("length",size).put("layout",parts[2]).put("sha256",hash)
+                if(prior==null){
+                    // Persist only canonical full-resolution stage files at the publication barrier.
+                    // A pre-ready interruption still discards the incomplete capture.
+                    java.io.RandomAccessFile(file,"rw").use{it.fd.sync()}
+                    unique[key]=file.name to offset;offset+=size
+                }else{
+                    entry.put("aliasOf",prior.first)
+                    // Keep identical logical stage names, layouts and offsets for replay, but store
+                    // each exact byte sequence only once. Never quantize or downsample.
+                    check(file.delete()){ "duplicate stage cleanup failed" }
+                }
+                entries.put(entry)
             }
-            PLog.i("Iris27028Dump",if(failure27039==null) "Queued after JPEG publication $path bytes=$bytes stages=$sequence" else "Queued failed capture $path bytes=$bytes stages=$sequence reason=$reason27039")
-        }catch(e:Exception){PLog.w("Iris27028Dump","Queue failed: ${e.message}")}
-        catch(e:OutOfMemoryError){PLog.w("Iris27028Dump","Queue failed: memory limit")}
+            val required=listOf("replay_normal_color27037","replay_normal_gb27037","normal_coverage","replay_resolved_before_denoise27037","02_denoised","03_chroma_cleanup","replay_final_fused27037","exact_pre_jpeg_sdr","final_gainmap")
+            val missing=required.filter{key->names27070.none{it.substringAfter('_') in listOf("$key.bin","${key}_expanded.bin","${key}_float32.bin","${key}_uint32.bin")}}
+            val json=JSONObject().put("schema",27070).put("captureId",dir.name).put("raw",rawEntries27070).put("normalCaptured",totalNormals27070).put("auxDeliveredToSpool",totalAux27070).put("publishedPhotoName",displayName).put("publishedPhotoUri",uri.toString()).put("pipelineEntries",entries).put("pipelineBytes",offset).put("notes",JSONArray(manifest.filter{it.startsWith("SKIPPED")||it.startsWith("REUSED")})).put("missingRequiredStages",JSONArray(missing)).put("originalNormalStackReplay",false).put("fullReplayCertified",false).put("outputSha256",jpegHash).put("diagnosticsSha256",Iris27070ArchiveIntegrity.sha256(File(dir,"diagnostics.txt")))
+            durableText27070(File(dir,"replay.json"),json.toString())
+            check(File(dir,".destination").isFile){"diagnostic destination unavailable"}
+            durableText27070(File(dir,".ready"),dir.name)
+            handedOff=true
+            if(missing.isNotEmpty())PLog.w("Iris27070Dump","${dir.name} incomplete replay witnesses: ${missing.joinToString()}")
+        }catch(e:Exception){reportFailure27070(context,dir.name,"Diagnostic capture incomplete: ${e.message}")}
+        catch(e:OutOfMemoryError){reportFailure27070(context,dir.name,"Diagnostic memory limit")}
     }
-    fun discardUnlessQueued(){if(!handedOff){try{dir.deleteRecursively()}finally{finishStaging(dir.name);release(dir.name)}}}
+    fun terminal27070(uri:android.net.Uri?,displayName:String){
+        try{if(uri!=null)commitPublished27070(uri,displayName)}finally{discardUnlessQueued()}
+    }
+    fun discardUnlessQueued(){if(!handedOff)retireScratch27070(dir)}
     companion object{
         const val KEY="pref_iris_27024_intermediate_dump"
-        private const val FULL_KEY27038="pref_iris_27038_full_replay"
-        private const val MAX_BYTES=44L*1024*1024
-        private const val FINAL_REPLAY_RESERVE27037=24L*1024*1024
+        private const val MAX_BYTES=12L*1024*1024*1024
         internal const val RESERVE_BYTES=512L*1024*1024
         private val active=ThreadLocal<Iris27024StageDump?>()
-        private val reserved=AtomicReference<String?>(null)
-        private val staging=AtomicReference<String?>(null)
-        private val archiveOwner=AtomicReference<Any?>(null)
+        private val gate=Iris27070SessionGate()
         private val ownershipLock=Any()
+        private var recovered27070=false
         private val busy=AtomicInteger(0)
+        private val listeners27070=java.util.concurrent.CopyOnWriteArrayList<Runnable>()
+        private val ui27070=android.os.Handler(android.os.Looper.getMainLooper())
+        private val recovery27070=java.util.concurrent.Executors.newSingleThreadExecutor()
+        private val idPattern27070=Regex("27070-[0-9]+-[0-9a-f-]{36}")
+        @Volatile private var visible27070=false
+        @JvmStatic fun subscribe27070(listener:Runnable){listeners27070.addIfAbsent(listener);notify27070()}
+        @JvmStatic fun unsubscribe27070(listener:Runnable){listeners27070.remove(listener)}
+        private fun notify27070(){ui27070.post{listeners27070.forEach{runCatching{it.run()}}}}
+        internal fun reportFailure27070(context:Context,id:String,reason:String){
+            PLog.w("Iris27070Dump","$id $reason")
+            ui27070.post{runCatching{android.widget.Toast.makeText(context.applicationContext,"Diagnostic dump failed: $reason",android.widget.Toast.LENGTH_LONG).show()}}
+        }
+        internal fun retireScratch27070(dir:File){
+            // Clear admission marker first, only after commit or explicit terminal failure.
+            val ready=File(dir,".ready")
+            if(ready.exists()&&!ready.delete())PLog.w("Iris27070Dump","Cannot remove ready marker ${dir.name}")
+            if(!dir.deleteRecursively())PLog.w("Iris27070Dump","Scratch cleanup deferred ${dir.name}")
+        }
+        internal fun durableText27070(file:File,value:String){
+            val temp=File(file.parentFile,file.name+".tmp")
+            temp.outputStream().use{it.write(value.toByteArray(Charsets.UTF_8));it.fd.sync()}
+            check(temp.renameTo(file)){"durable marker ${file.name}"}
+            // A ready rename must survive process death. Android/Linux supports fsync on a directory.
+            val fd=android.system.Os.open(checkNotNull(file.parentFile).absolutePath,android.system.OsConstants.O_RDONLY,0)
+            try{check(android.system.OsConstants.S_ISDIR(android.system.Os.fstat(fd).st_mode)){"not a diagnostic directory"};android.system.Os.fsync(fd)}finally{android.system.Os.close(fd)}
+        }
         fun current()=active.get()
         fun replayDraw27037(program:Int,quad:Boolean=false){
             active.get()?.graph27037?.let{g->g.safe{g.draw(program,quad)}}
@@ -431,114 +321,91 @@ internal class Iris27024StageDump private constructor(
         fun captureStarted(){busy.incrementAndGet()}
         fun captureEnded(){busy.decrementAndGet()}
         internal fun activeCaptures()=busy.get()
-        internal fun claimArchive(context:Context,id:String,owner:Any):Boolean=synchronized(ownershipLock){
-            val dir=File(root(context),id)
-            if(archiveOwner.get()!=null || (staging.get()!=null&&staging.get()!=id) ||
-                (reserved.get()!=null&&reserved.get()!=id) || File(dir,".failed").isFile ||
-                (staging.get()!=id&&!File(dir,".ready").isFile))return@synchronized false
-            reserved.set(id)
-            archiveOwner.set(owner)
-            true
-        }
-        internal fun releaseArchive(id:String,owner:Any)=synchronized(ownershipLock){
-            if(archiveOwner.compareAndSet(owner,null)&&staging.get()!=id&&reserved.get()==id)reserved.set(null)
-            Unit
-        }
-        internal fun release(id:String)=synchronized(ownershipLock){
-            if(staging.get()!=id&&archiveOwner.get()==null&&reserved.get()==id)reserved.set(null)
-            Unit
-        }
-        private fun finishStaging(id:String)=synchronized(ownershipLock){if(staging.get()==id)staging.set(null);Unit}
-        internal fun root(context:Context)=File(context.noBackupFilesDir,"iris27030_diagnostics")
-        // A permanently failing provider must not block all later captures. Keep the
-        // latest failed staging directory for inspection; do not silently retry forever.
-        private const val MAX_ARCHIVE_ATTEMPTS=2
+        internal fun root(context:Context)=File(context.noBackupFilesDir,"iris27070_diagnostics")
+        private fun ready(context:Context,id:String)=File(File(root(context),id),".ready").isFile
         internal fun pending(context:Context)=root(context).listFiles()?.filter{
-            it.isDirectory&&File(it,".ready").isFile&&!File(it,".failed").isFile
+            it.isDirectory&&idPattern27070.matches(it.name)&&File(it,".ready").isFile
         }?.minByOrNull{it.lastModified()}
-        internal fun noteArchiveFailure(context:Context,id:String,reason:String,owner:Any?=null)=synchronized(ownershipLock){
-            // A denied duplicate start is not a failed archive if its worker owns it.
-            if(archiveOwner.get()!==owner)return@synchronized
-            val dir=File(root(context),id)
-            if(!File(dir,".ready").isFile||File(dir,".failed").isFile)return@synchronized
-            try{
-                val attempts=File(dir,".attempts")
-                val count=(runCatching{attempts.readText().trim().toInt()}.getOrDefault(0).coerceIn(0,MAX_ARCHIVE_ATTEMPTS)+1)
-                val next=File(dir,".attempts.tmp")
-                next.outputStream().use{it.write(count.toString().toByteArray(Charsets.UTF_8));it.fd.sync()}
-                check(next.renameTo(attempts)){"archive attempt marker"}
-                if(count>=MAX_ARCHIVE_ATTEMPTS){
-                    val failed=File(dir,".failed")
-                    failed.outputStream().use{it.write(reason.take(512).toByteArray(Charsets.UTF_8));it.fd.sync()}
-                    PLog.w("Iris27028Dump","Archive $id isolated after $count attempts: $reason")
-                }else PLog.w("Iris27028Dump","Archive $id retry $count/$MAX_ARCHIVE_ATTEMPTS: $reason")
-            }catch(e:Exception){PLog.w("Iris27028Dump","Archive failure marker unavailable: ${e.message}")}
-            Unit
+        internal fun captureOwns27070(id:String)=gate.capturing(id)
+        internal fun durableFor27070(context:Context,id:String)=ready(context,id)
+        internal fun claimArchive(context:Context,id:String,owner:Any):Boolean=synchronized(ownershipLock){
+            if(!gate.busy()&&ready(context,id))gate.restore(id)
+            gate.claim(id,owner)
         }
+        internal fun releaseArchive(context:Context,id:String,owner:Any){
+            synchronized(ownershipLock){gate.finishWorker(id,owner,ready(context,id))};notify27070()
+        }
+        internal fun recoverReleased27070(context:Context,id:String){
+            val recover=synchronized(ownershipLock){visible27070&&ready(context,id)&&!gate.capturing(id)&&!gate.hasWorker(id)&&gate.restore(id)}
+            if(recover&&!Iris27030DiagnosticArchiveService.request(context,id))failUnownedReady27070(context,id,"cannot resume released archive")
+        }
+        internal fun ownsArchive27070(id:String,owner:Any)=gate.ownsWorker(id,owner)
+        internal fun endCapture27070(context:Context,id:String,durable:Boolean){
+            val ended=synchronized(ownershipLock){gate.finishCapture(id,durable&&ready(context,id))}
+            if(!ended)return
+            notify27070()
+            if(durable&&!gate.hasWorker(id)){
+                // Background FGS starts can be denied. A durable job stays reserved and
+                // is restarted on the next Activity resume, never replaced by a new photo.
+                if(!Iris27030DiagnosticArchiveService.request(context,id)&&visible27070)failUnownedReady27070(context,id,"foreground service start denied")
+            }
+        }
+        internal fun failUnownedReady27070(context:Context,id:String,reason:String){
+            recovery27070.execute{
+                val owner=Any()
+                val claimed=synchronized(ownershipLock){ready(context,id)&&!gate.capturing(id)&&!gate.hasWorker(id)&&gate.claim(id,owner)}
+                if(!claimed)return@execute
+                try{Iris27030DiagnosticArchiveService.cleanupFailed27070(context,id);reportFailure27070(context,id,reason)}
+                finally{releaseArchive(context,id,owner)}
+            }
+        }
+        internal fun foregroundStartFailed27070(context:Context,id:String,reason:String){
+            if(visible27070)failUnownedReady27070(context,id,reason)
+        }
+        @JvmStatic fun pause27070(){visible27070=false}
         internal fun resumePending(context:Context){
-            val dir=synchronized(ownershipLock){
-                if(staging.get()!=null||archiveOwner.get()!=null)return
-                val job=pending(context)
-                // An accepted but never delivered service intent has no live worker.
-                // Reclaim it (or clear a stale reservation) on the next camera resume.
-                reserved.set(job?.name)
-                job
-            }?:return
-            if(!Iris27030DiagnosticArchiveService.request(context,dir.name)){
-                noteArchiveFailure(context,dir.name,"pending service start failed")
-                release(dir.name)
+            visible27070=true
+            val job=synchronized(ownershipLock){
+                val next=pending(context)
+                recovered27070=true
+                if(next!=null&&!gate.capturing(next.name)&&!gate.hasWorker(next.name)&&gate.restore(next.name))next.name else null
             }
-        }
-        fun open(context:Context):Iris27024StageDump?{
-            val app=context.applicationContext as? PhotonCamera ?:return null
-            if(!runCatching{app.settingsManager.getBoolean(SettingsManager.SCOPE_GLOBAL,KEY,false)}.getOrDefault(false)){
-                PLog.i("Iris27028Dump","27037 diagnostic replay disabled by capture setting")
-                return null
-            }
-            val id="27042-${System.currentTimeMillis()}-${UUID.randomUUID()}"
-            val blocked=synchronized(ownershipLock){
-                when {
-                    staging.get()!=null||archiveOwner.get()!=null -> "active"
-                    pending(context)!=null -> "pending"
-                    else -> {reserved.set(id);staging.set(id);null}
+            // Incomplete staging from a dead process cannot be reconstructed. Do not
+            // touch any directory whose current shutter or service still owns it.
+            recovery27070.execute{
+                root(context).listFiles()?.filter{it.isDirectory&&idPattern27070.matches(it.name)&&!File(it,".ready").isFile}?.forEach{dir->
+                    val orphan=synchronized(ownershipLock){!gate.capturing(dir.name)&&!gate.hasWorker(dir.name)&&!File(dir,".ready").isFile}
+                    if(orphan)retireScratch27070(dir)
                 }
+                Iris27030DiagnosticArchiveService.retryCleanup27070(context)
             }
-            if(blocked!=null){
-                if(blocked=="pending")resumePending(context)
-                PLog.w("Iris27028Dump","Previous archive $blocked; diagnostic capture skipped")
-                return null
-            }
+            notify27070()
+            if(job!=null&&!Iris27030DiagnosticArchiveService.request(context,job))failUnownedReady27070(context,job,"cannot resume diagnostic export")
+        }
+        @JvmStatic fun enabled(context:Context):Boolean=(context.applicationContext as? PhotonCamera)?.let{runCatching{it.settingsManager.getBoolean(SettingsManager.SCOPE_GLOBAL,KEY,false)}.getOrDefault(false)}?:false
+        @JvmStatic fun isBusy27070(context:Context?):Boolean=synchronized(ownershipLock){
+            if(!recovered27070&&context!=null){pending(context)?.let{gate.restore(it.name)};recovered27070=true}
+            gate.busy()
+        }
+        fun reserve27070(context:Context,id:String):Boolean{
+            val result=synchronized(ownershipLock){idPattern27070.matches(id)&&pending(context)==null&&gate.reserve(id)}
+            if(result)notify27070();return result
+        }
+        fun open(context:Context,id:String):Iris27024StageDump?{
+            if(!gate.capturing(id))return null
             return try{
                 val root=root(context);root.mkdirs()
-                // No ready job exists and this capture owns the only reservation.
-                // Remove incomplete old captures/temporary archives, never a committed job.
-                root.listFiles()?.filter{!File(it,".ready").isFile&&!File(it,".failed").isFile}?.forEach{it.deleteRecursively()}
-                // Preserve one failed staged archive for diagnosis without unbounded scratch growth.
-                root.listFiles()?.filter{it.isDirectory&&File(it,".failed").isFile}
-                    ?.sortedByDescending{File(it,".failed").lastModified()}?.drop(1)?.forEach{
-                        PLog.w("Iris27028Dump","Removing older isolated archive ${it.name}");it.deleteRecursively()
-                    }
-                val dir=File(root,id);check(dir.mkdir() && dir.usableSpace>RESERVE_BYTES)
-                // Establish foreground-service ownership while the camera is visible.
-                // The service cannot compress until the terminal capture ready marker exists.
+                val dir=File(root,id);check(dir.mkdir()&&dir.usableSpace>RESERVE_BYTES){"diagnostic scratch unavailable"}
+                val destination=checkNotNull(com.particlesdevs.photoncamera.util.SimpleStorageHelper.freezeDiagnosticDestination(context)){"diagnostic storage unavailable"}
+                durableText27070(File(dir,".destination"),destination)
                 Iris27030DiagnosticArchiveService.request(context,id)
-                Iris27024StageDump(context.applicationContext,dir,"diagnostics/$id.zip",
-                    runCatching{app.settingsManager.getBoolean(SettingsManager.SCOPE_GLOBAL,FULL_KEY27038,false)}.getOrDefault(false))
-            }catch(e:Exception){finishStaging(id);release(id);PLog.w("Iris27028Dump","Storage unavailable: ${e.message}");null}
-            catch(e:OutOfMemoryError){finishStaging(id);release(id);PLog.w("Iris27028Dump","Storage unavailable: memory limit");null}
+                Iris27024StageDump(context.applicationContext,dir,"diagnostics/$id.zip")
+            }catch(e:Exception){File(root(context),id).deleteRecursively();reportFailure27070(context,id,"Storage unavailable: ${e.message}");null}
+            catch(e:OutOfMemoryError){File(root(context),id).deleteRecursively();reportFailure27070(context,id,"Storage memory limit");null}
         }
+
     }
 }
-internal object Iris27028ArchiveNative {
-    init { System.loadLibrary("dngCreator") }
-    external fun open(path:String):Long
-    external fun begin(handle:Long,name:String,size:Long):Boolean
-    external fun write(handle:Long,buffer:ByteBuffer,count:Int):Boolean
-    external fun end(handle:Long):Boolean
-    external fun close(handle:Long):Boolean
-}
-
-
 /** Replay only the known raster graph, not Android capture/control or unrecorded compute.
  * Unsupported GL state is explicit and stops this diagnostic graph, never the photograph. */
 private class ReplayGraph27037(private val dump:Iris27024StageDump,private val key:String,private val aliases:Map<Int,String>){

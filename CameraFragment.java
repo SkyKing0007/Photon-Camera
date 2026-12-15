@@ -182,6 +182,45 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
     private android.view.ViewTreeObserver.OnPreDrawListener iris26675ManualPreDrawListener = null;
     public float displayAspectRatio;
     private boolean iris26562DeferredForegroundReset = false;
+    /* IRIS_26935_CROSS_FRAGMENT_PROCESS_OWNER: no activity is retained by
+     * the processing relay. The current foreground view subscribes on resume. */
+    private boolean mDiagnostic27070WasBusy;
+    private final Runnable mDiagnostic27070Listener = () -> {
+        final android.app.Activity activity = getActivity();
+        if (activity == null) return;
+        activity.runOnUiThread(() -> {
+            if (!isAdded() || mCameraUIView == null) return;
+            boolean saving = com.hinnka.mycamera.processor.experimentc.original129.raw.Iris27024StageDump.isBusy27070(activity);
+            if (!saving && !mDiagnostic27070WasBusy) return;
+            if (!saving && CaptureController.isProcessing) return;
+            mDiagnostic27070WasBusy = saving;
+            // Existing camera keep-screen-on policy is not cleared by diagnostics.
+            mCameraUIView.activateShutterButton(!saving);
+            mCameraUIView.setProcessingProgressBarIndeterminate(saving);
+            mCameraUIView.lockUIForBurst(saving);
+        });
+    };
+    private final com.particlesdevs.photoncamera.capture.Iris26935BOnSession.Listener
+            mIris26935BOnListener = (token, busy, event) -> {
+        final CameraUIView view = mCameraUIView;
+        if (view == null || ("SUBSCRIBE".equals(event) && !busy)) return;
+        final Activity owner = activity;
+        if (owner == null) return;
+        owner.runOnUiThread(() -> {
+            if (!isAdded() || mCameraUIView != view) return;
+            // Reject queued terminal UI events from an older batch after a
+            // newer token has armed; the UI can never outrun processor state.
+            if (busy != com.particlesdevs.photoncamera.capture.Iris26935BOnSession.isActive()) return;
+            if (busy && token != com.particlesdevs.photoncamera.capture.Iris26935BOnSession.currentToken()) return;
+            view.activateShutterButton(!busy);
+            if (!busy && (event.startsWith("FAILED:") || event.startsWith("SAVED:"))) {
+                view.setProcessingProgressBarIndeterminate(false);
+                view.lockUIForBurst(false);
+            }
+            Log.i(TAG, "IRIS_26935_B_ON_SHUTTER_UI token=" + token + " busy=" + busy
+                    + " event=" + event + " monoNs=" + System.nanoTime());
+        });
+    };
     private HorizonIndicatorView mHorizonIndicatorView;
 
     public CameraFragment() {
@@ -267,8 +306,12 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
         final int availableW = parent.getWidth();
         final int availableH = parent.getHeight();
         if (availableW <= 0 || availableH <= 0) return;
-        boolean landscape = getResources().getConfiguration().orientation ==
-                android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        // Activity is portrait locked; resource orientation can disagree with
+        // actual physical lens orientation when the phone is turned sideways.
+        // Source-content aspect is refined from the successful native frame
+        // by VulkanRawPreviewView after Camera2 opens.
+        final int physicalRotation = PhotonCamera.getGravity().getRotation();
+        boolean landscape = physicalRotation == 0 || physicalRotation == 180;
         final int targetW;
         final int targetH;
         if (landscape) {
@@ -456,6 +499,14 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
         PreferenceKeys.setCameraModeOrdinal(CameraMode.MOTION.ordinal());
         PreferenceKeys.setIrisSuperRes(false);
         IrisZoomController.resetForForegroundSession();
+        /* IRIS_26947_FOREGROUND_REAR_ONE_X_ROUTE
+         * Resetting the static zoom owner does not by itself update the camera
+         * preference: the old front camera ID could still be used on resume.
+         * Resolve the existing inventory now (before Camera2 opens) to commit
+         * the same physical rear 1x owner used by fresh-process startup. */
+        if (irisZoomController != null) {
+            irisZoomController.onLensInventoryReady();
+        }
         PhotonCamera.getSettings().loadCache();
         if (mCameraUIView != null) mCameraUIView.forceForegroundMotionReset();
         updateSettingsBar();
@@ -467,6 +518,7 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
     @Override
     public void onResume() {
         super.onResume();
+        com.hinnka.mycamera.processor.experimentc.original129.raw.Iris27024StageDump.subscribe27070(mDiagnostic27070Listener);
         updateSettingsBar();
         mSwipe.init();
         this.mCameraUIView.refresh(CaptureController.isProcessing);
@@ -477,6 +529,7 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
             endPlayer = MediaPlayer.create(activity,R.raw.sound_end);
             cameraFragmentViewModel.updateGalleryThumb(null);
         });
+        com.particlesdevs.photoncamera.capture.Iris26935BOnSession.subscribe(mIris26935BOnListener);
         cameraFragmentViewModel.onResume();
         auxButtonsViewModel.setAuxButtonListener(mCameraUIEventsListener);
         if (mHorizonIndicatorView != null) {
@@ -506,6 +559,8 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
 
     @Override
     public void onPause() {
+        com.hinnka.mycamera.processor.experimentc.original129.raw.Iris27024StageDump.unsubscribe27070(mDiagnostic27070Listener);
+        com.particlesdevs.photoncamera.capture.Iris26935BOnSession.unsubscribe(mIris26935BOnListener);
         PhotonCamera.getGravity().unregister();
         PhotonCamera.getGyro().unregister();
         PhotonCamera.getSettings().saveID();
@@ -785,6 +840,7 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
 
     @Override
     public boolean onBackPressed() {
+        if (com.hinnka.mycamera.processor.experimentc.original129.raw.Iris27024StageDump.isBusy27070(getContext())) return true;
         boolean handleBack = false;
         if (cameraFragmentViewModel.isSettingsBarVisible()) {
             cameraFragmentViewModel.setSettingsBarVisible(false);
@@ -904,6 +960,10 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
         float top = (((float) meteringRectangle.getX() / size.getWidth()) * (textureView.getHeight()));
         float width = (((float) meteringRectangle.getHeight() / size.getHeight()) * (textureView.getWidth()));
         float height = (((float) meteringRectangle.getWidth() / size.getWidth()) * (textureView.getHeight()));
+        if (captureController.iris27008PreviewOpticallyInverted()) {
+            return new RectF(left, textureView.getHeight() - top - height,
+                    left + width, textureView.getHeight() - top);
+        }
         //left = textureView.getWidth() - left;
         return new RectF(
                 //meteringRectangle.getY()-left, //Left
@@ -1086,6 +1146,10 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
         Intent settingsIntent = new Intent(activity, SettingsActivity.class);
         // Pass current camera mode to settings
         settingsIntent.putExtra("camera_mode", PreferenceKeys.getCameraModeOrdinal());
+        if (captureController != null) {
+            settingsIntent.putExtra("iris_26983_settings_requested_id", PreferenceKeys.getCameraID());
+            settingsIntent.putExtra("iris_26983_settings_physical_id", captureController.iris26983SettingsPhysicalId());
+        }
         startActivity(settingsIntent);
     }
 
@@ -1199,7 +1263,17 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
                 return;
             }
             mCameraUIView.setProcessingProgressBarIndeterminate(true);
-            mCameraUIView.activateShutterButton(true);
+            /* After the physical RAW burst is handed off, the repeating preview
+             * and touch/focus may resume without opening the shutter. The frozen
+             * B/ON session remains sole shutter click owner until JPEG save. */
+            if (com.particlesdevs.photoncamera.capture.Iris26935BOnSession.isActive()) {
+                mCameraUIView.lockUIForBurst(false);
+            }
+            /* B/SR ON may be rendering the original RawLens 15-RAW LKR;
+             * never reactivate its shutter merely because background work began. */
+            mCameraUIView.activateShutterButton(
+                    !com.particlesdevs.photoncamera.capture.Iris26935BOnSession.isActive() &&
+                    (captureController == null || !captureController.iris26978CIsUiBusy()));
             showNotification(processName);
         }
 
@@ -1218,9 +1292,14 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
         @Override
         public void onProcessingFinished(Object obj) {
             logD("onProcessingFinished: " + obj);
-            mCameraUIView.setProcessingProgressBarIndeterminate(false);
-            mCameraUIView.activateShutterButton(true);
-            mCameraUIView.lockUIForBurst(false);
+            /* Duplicate HDRX/Motion terminal notifications are not JPEG success.
+             * In B/ON only the verified publish or terminal error releases. */
+            if (!com.particlesdevs.photoncamera.capture.Iris26935BOnSession.isActive() &&
+                    (captureController == null || !captureController.iris26978CIsUiBusy())) {
+                mCameraUIView.setProcessingProgressBarIndeterminate(false);
+                mCameraUIView.activateShutterButton(true);
+                mCameraUIView.lockUIForBurst(false);
+            }
             if (PhotonCamera.getSettings().selectedMode != CameraMode.RAWVIDEO) {
                 stopNotification();
             }
@@ -1300,6 +1379,8 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
                  */
                 mCameraUIView.setCaptureProgressBarOpacity(1.0f);
                 mCameraUIView.lockUIForBurst(true);
+                if (captureController != null && captureController.iris26978CIsUiBusy())
+                    mCameraUIView.activateShutterButton(false);
             }
             //textureView.post(() -> textureView.setAlpha(0.8f));
         }
@@ -1413,6 +1494,16 @@ public class CameraFragment extends Fragment implements BaseActivity.BackPressed
 
         @Override
         public void onRequestTriggerMediaScanner(Uri fileUri) {
+            // A committed MediaStore row needs no filesystem scanner. Reuse the
+            // universal exact-item thumbnail route, rather than querying newest.
+            if (fileUri != null && "content".equals(fileUri.getScheme()) &&
+                    "media".equals(fileUri.getAuthority())) {
+                final Activity owner = activity;
+                if (owner != null) owner.runOnUiThread(() -> {
+                    if (isAdded()) cameraFragmentViewModel.updateGalleryThumb(fileUri);
+                });
+                return;
+            }
             triggerMediaScanner(fileUri);
         }
     }

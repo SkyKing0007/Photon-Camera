@@ -34,6 +34,50 @@ internal object Iris27028SdrPolicy {
         return result
     }
 
+    /** SDR spatial-only exposure field. Three symmetric normalized box passes
+     * in each axis approximate a broad Gaussian. Scale follows map extent, not
+     * the lens or pixel resolution. Positive constant fields and the arithmetic
+     * mean gain are preserved; no per-edge correction or borrowed RGB is used.
+     * Reflect at image boundaries so a bright border is not over-represented.
+     */
+    fun broadExposureField27067(gains: FloatArray, w: Int, h: Int): FloatArray? {
+        if (w < 32 || h < 32 || w.toLong()*h != gains.size.toLong() ||
+            gains.any { !it.isFinite() || it <= 0f }) return null
+        val lo = gains.minOrNull() ?: return null
+        val hi = gains.maxOrNull() ?: return null
+        if (lo == hi) return null
+        val rx = maxOf(1, w / 16)
+        val ry = maxOf(1, h / 16)
+        var source = gains.copyOf()
+        var target = FloatArray(gains.size)
+        fun reflected(i: Int, n: Int): Int = when {
+            i < 0 -> -i - 1
+            i >= n -> 2*n - i - 1
+            else -> i
+        }
+        fun pass(horizontal: Boolean, radius: Int) {
+            val length = if (horizontal) w else h
+            val lines = if (horizontal) h else w
+            val stride = if (horizontal) 1 else w
+            val count = (radius*2 + 1).toDouble()
+            for (line in 0 until lines) {
+                val start = if (horizontal) line*w else line
+                var sum = 0.0
+                for (k in -radius..radius) sum += source[start + reflected(k,length)*stride]
+                for (i in 0 until length) {
+                    target[start+i*stride] = (sum/count).toFloat().coerceIn(lo,hi)
+                    if (i+1 < length) {
+                        sum -= source[start+reflected(i-radius,length)*stride]
+                        sum += source[start+reflected(i+radius+1,length)*stride]
+                    }
+                }
+            }
+            val swap = source; source = target; target = swap
+        }
+        repeat(3) { pass(true,rx); pass(false,ry) }
+        return source
+    }
+
     // A scene-referred, capture-private curve. The measured old output is only used
     // to locate highlight pressure, never as a substitute for original scene color.
     internal data class CaptureHighlight27032(val x: FloatArray, val y: FloatArray, val slopes: FloatArray, val sceneShoulder27042: Boolean = false)
