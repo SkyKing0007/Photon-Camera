@@ -41,4 +41,15 @@ with tempfile.TemporaryDirectory() as td:
  e=entries.copy();e['old.raw']=b'old';corrupt('extra previous data',e=e)
  e=entries.copy();e[witness['name']]=(fixture/'bad.dng').read_bytes();corrupt('corrupt DNG payload',e=e)
  corrupt('duplicate ZIP entry',duplicate=True)
+ # Same existing archive regression, now also exercise the new lightweight ZIP format.
+ light=copy.deepcopy(manifest)
+ for i,record in enumerate(light['pipelineEntries']):record['layout']='UTF-8' if i<2 else 'GL ROI 128x70'
+ q={'schema':1,'captureId':cid,'includedSettings':['0001_a.bin','0002_alias.bin'],'omittedStages':['0003_b.bin'],'renderingCertified':False}
+ small={k:v for k,v in entries.items() if k!='pipeline.bin'};small.update({'settings/0001_a.bin':a,'settings/0002_alias.bin':a,'lightweight.json':json.dumps(q).encode()})
+ z=write(light,small);verify(z,t/'light');assert (t/'light'/'settings'/'0002_alias.bin').read_bytes()==a and not (t/'light'/'pipeline.bin').exists()
+ e=small.copy();e['settings/0001_a.bin']=b'wrong capture';corrupt('stale lightweight setting',light,e)
+ e=small.copy();e.pop('settings/0002_alias.bin');corrupt('missing lightweight setting',light,e)
+ e=small.copy();e['pipeline.bin']=a+b;corrupt('unexpected full stream',light,e)
+ qbad=copy.deepcopy(q);qbad['captureId']='previous';e=small.copy();e['lightweight.json']=json.dumps(qbad).encode();corrupt('stale lightweight owner',light,e)
+ qbad=copy.deepcopy(q);qbad['includedSettings'].remove('0002_alias.bin');qbad['omittedStages'].append('0002_alias.bin');e=small.copy();e.pop('settings/0002_alias.bin');e['lightweight.json']=json.dumps(qbad).encode();corrupt('required setting omitted',light,e)
  print('PASS archive reader: '+str(len(negatives))+' negative cases; '+', '.join(negatives))

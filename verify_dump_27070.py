@@ -104,14 +104,21 @@ def verify_dng(file,witness,decoder=None):
 
 def verify(archive,extract=None,decoder=None,metadata_only=False):
  with zipfile.ZipFile(archive) as z, tempfile.TemporaryDirectory() as td:
-  names=z.namelist();assert len(names)==len(set(names)) and len(names)<=12
+  names=z.namelist();assert len(names)==len(set(names))
   m=json.loads(z.read('replay.json'));assert m['schema']==27070
   cid=m['captureId'];assert re.fullmatch(r'27070-[0-9]+-[0-9a-f-]{36}',cid)
   r=m['raw'];assert 1<=len(r)<=8 and sum(x['reference'] for x in r)==1
   assert all(x['role']=='NORMAL' for x in r if x['reference'])
   normals=sum(x['role']=='NORMAL' for x in r);assert normals==min(3,m['normalCaptured']) and normals>=1 and len(r)-normals==m['auxDeliveredToSpool']<=5
   assert len({x['timestampNs'] for x in r})==len(r) and len({x['frameNumber'] for x in r})==len(r) and all(x['captureId']==cid for x in r)
-  assert set(names)=={leaf(x['name']) for x in r}|{'pipeline.bin','replay.json','diagnostics.txt','output.jpg'} and len(names)==len(r)+4
+  base={leaf(x['name']) for x in r}|{'replay.json','diagnostics.txt','output.jpg'}
+  light='lightweight.json' in names
+  if light:
+   q=json.loads(z.read('lightweight.json'));assert q['schema']==1 and q['captureId']==cid and q['renderingCertified'] is False
+   assert m['fullReplayCertified'] is False
+   included=q['includedSettings'];omitted=q['omittedStages'];assert len(set(included))==len(included) and len(set(omitted))==len(omitted) and not set(included)&set(omitted)
+   assert set(names)==base|{'lightweight.json'}|{'settings/'+leaf(n) for n in included}
+  else:assert set(names)==base|{'pipeline.bin'} and len(names)==len(r)+4
   assert json.loads(z.read('diagnostics.txt'))['captureId']==cid
   for n,k in [('output.jpg','outputSha256'),('diagnostics.txt','diagnosticsSha256')]:
    with z.open(n) as f:assert digest(f)==m[k]
@@ -121,26 +128,44 @@ def verify(archive,extract=None,decoder=None,metadata_only=False):
    if not metadata_only:verify_dng(p,x,decoder)
    p.unlink()
   if extract:extract.mkdir(parents=True,exist_ok=False)
-  with z.open('pipeline.bin') as f:
-   off=0;seen=set();canonical={}
+  if light:
+   off=0;seen=set();canonical={};selected=set()
    for e in m['pipelineEntries']:
-    name=leaf(e['name']);assert name not in seen;seen.add(name);spec=(e['offset'],e['length'],e['sha256']);assert spec[1]>=0
-    if 'aliasOf' in e:
-     origin=leaf(e['aliasOf']);assert canonical[origin]==spec
-     if extract:shutil.copyfile(extract/origin,extract/name)
-     continue
-    assert spec[0]==off
-    if extract:
-     with (extract/name).open('xb') as out:h=digest(f,spec[1],out)
-    else:h=digest(f,spec[1])
-    assert h==spec[2],name;off+=spec[1];canonical[name]=spec
-   assert off==m['pipelineBytes'] and off>0 and not f.read(1)
+    name=leaf(e['name']);assert name not in seen;seen.add(name);spec=(e['offset'],e['length'],e['sha256']);assert spec[1]>=0 and re.fullmatch('[0-9a-f]{64}',spec[2])
+    if 'aliasOf' in e:assert canonical[leaf(e['aliasOf'])]==spec
+    else:
+     assert spec[0]==off;off+=spec[1];canonical[name]=spec
+    layout=e.get('layout','');keep=name.endswith('_replay_gain_footprint27074.bin') or layout=='UTF-8' or (spec[1]<=262144 and not layout.startswith(('GL ROI','ARGB8888','bitmap','original file bytes')))
+    if keep:
+     selected.add(name);entry='settings/'+name;assert z.getinfo(entry).file_size==spec[1]
+     with z.open(entry) as f:
+      if extract:
+       (extract/'settings').mkdir(exist_ok=True)
+       with (extract/'settings'/name).open('xb') as out:h=digest(f,None,out)
+      else:h=digest(f)
+     assert h==spec[2],name
+   assert off==m['pipelineBytes'] and off>0 and selected==set(included) and seen-selected==set(omitted)
+  else:
+   with z.open('pipeline.bin') as f:
+    off=0;seen=set();canonical={}
+    for e in m['pipelineEntries']:
+     name=leaf(e['name']);assert name not in seen;seen.add(name);spec=(e['offset'],e['length'],e['sha256']);assert spec[1]>=0
+     if 'aliasOf' in e:
+      origin=leaf(e['aliasOf']);assert canonical[origin]==spec
+      if extract:shutil.copyfile(extract/origin,extract/name)
+      continue
+     assert spec[0]==off
+     if extract:
+      with (extract/name).open('xb') as out:h=digest(f,spec[1],out)
+     else:h=digest(f,spec[1])
+     assert h==spec[2],name;off+=spec[1];canonical[name]=spec
+    assert off==m['pipelineBytes'] and off>0 and not f.read(1)
   if extract:
    for n in names:
-    if n=='pipeline.bin':continue
+    if n=='pipeline.bin' or n.startswith('settings/'):continue
     with z.open(n) as f,(extract/leaf(n)).open('xb') as out:shutil.copyfileobj(f,out,1024*1024)
   assert z.testzip() is None
-  print('PASS archive membership, capture identity, CRC, pipeline offsets/aliases and SHA-256:',cid)
+  print('PASS archive membership, capture identity, CRC, stage offsets/aliases and retained SHA-256:',cid,'lightweight:',light)
   print('RAW sample verification:',not metadata_only,'rendering parity certified:',m.get('fullReplayCertified',False),'missing stages:',m.get('missingRequiredStages',[]))
   return m
 if __name__=='__main__':
