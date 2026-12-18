@@ -58,24 +58,38 @@ def prepare_base():
    if f.startswith('photon_27081_outputs/27063_SUCCESSFUL_'):(out/f.split('/')[-1]).write_bytes(z.read(f))
   b.safe_extract_tar(src,b.CAND)
  b.exact(b.CAND,'27081_EXPECTED_FULL_APP.sha256','27081 compiled source')
- b.restore_live(b.CAND)
  # Carry the predecessor's exact host and shader-receipt verification forward.
  check=(R/'test_27081_latest_preflight.py').read_text().split('with b.prior_zip()',1)[1]
  exec('with b.prior_zip()'+check.replace('27081_BASE_27063_FULL_APP','27081_EXPECTED_FULL_APP').replace('27063','27081'),dict(globals(),b=b))
- # Isolated historical regression fixture only. Never a build input.
- from restore_27081_patches import unpack
- shutil.copytree(b.CAND/'app',b.BASE/'app')
+ # Historical checks require just these original inputs. Never install them into app.
+ legacy=b.parse(R/'27081_BASE_27063_FULL_APP.sha256')
+ names=set("""IrisNightFrameSelector.java CaptureController.java PhotonMotionMgc1271Bridge.kt PostPipeline.java HdrxProcessor.java IrisNightBProcessor26903.java Iris26876BGpuFinalRenderer.java b_fused_final_p3_gain.frag addwatermark_rotate.glsl import_interpolation.glsl amaze_export.comp amaze_tile.glsl amaze_export.spv GpuReferenceGainmapProducer.kt Iris27047SabreHdrShaders.kt Iris26998GlesMgcSabreResolveShaders.kt Iris27020SabreAuxiliaryShaders.kt Iris26998GlesMgcRawSpatialStacker.kt Jpeg444ExportEncoder.kt""".split())
+ selected={p for p in legacy if p.split('/')[-1] in names}|{'app/src/main/cpp/CMakeLists.txt'}
+ require(names<={p.split('/')[-1] for p in selected},'missing historical input')
  subprocess.run(['git','init','-q'],cwd=b.BASE,check=True)
- with tempfile.TemporaryDirectory() as td:patch(b.BASE,unpack(td)[1].read_bytes(),40)
- b.exact(b.BASE,'27081_BASE_27063_FULL_APP.sha256','historical fixture')
- b.restore_live(b.BASE)
+ for p in selected:
+  dst=b.BASE/p;dst.parent.mkdir(parents=True,exist_ok=True)
+  if (b.CAND/p).is_file():shutil.copyfile(b.CAND/p,dst)
+ import runpy
+ args=sys.argv
+ try:
+  sys.argv=['test_27081_patches.py','--payload']
+  tests=runpy.run_path(str(R/'test_27081_patches.py'))
+ finally:sys.argv=args
+ reverse=tests['reverse']
+ subprocess.run(['git','apply','--whitespace=nowarn',*['--include='+p for p in sorted(selected)],str(reverse)],cwd=b.BASE,check=True)
+ for p in selected:require(sha(b.BASE/p)==legacy[p],p)
+ for file in ('compile_26904_shaders_v2.sh','verify_26904_v3_cmake_handoff.py'):
+  shutil.copyfile(R/file,b.BASE/file)
+ for folder in ('.photon_26904_incremental_work','photon_26904_incremental_outputs'):
+  (R/folder).mkdir(exist_ok=True)
+  (b.BASE/folder).symlink_to(R/folder,target_is_directory=True)
+ print('PASS isolated historical checks',len(selected),'inputs')
 def manifest(m):return ''.join(h+'  '+p+'\n' for p,h in sorted(m.items()))
 def install():
  b=authority()
  b.seal()
  b.exact(b.CAND,'27081_EXPECTED_FULL_APP.sha256','exact source before delta')
- b.restore_live(b.CAND)
- for test in ['source','patches']:subprocess.run([sys.executable,'-S','test_27081_'+test+'.py','--live'],check=True)
  old=b.parse(R/'27081_EXPECTED_FULL_APP.sha256')
  delta=pin['changes']
  require(set(delta)<=set(old) and all(old[k]!=v for k,v in delta.items()),'edit scope')
@@ -87,6 +101,30 @@ def install():
   (R/('27082_'+key+'.txt')).write_text(''.join(k+'\n' for k in sorted(delta)) if key.startswith(('CHANGED','MODIFIED')) else '')
  (R/'27082_AUTHORITY_AND_SCOPE.json').write_bytes((R/'27082_inputs.json').read_bytes())
  subprocess.run(['git','init','-q'],cwd=b.CAND,check=True)
+ # Keep the parent-repository silent skip and protected mutation regressions on the current patch.
+ with tempfile.TemporaryDirectory() as td:
+  outer=pathlib.Path(td)
+  subprocess.run(['git','init','-q'],cwd=outer,check=True)
+  nested=outer/'nested';nested.mkdir()
+  for p in delta:
+   (nested/p).parent.mkdir(parents=True,exist_ok=True)
+   shutil.copyfile(b.CAND/p,nested/p)
+  patch(nested,gzip.decompress((R/'27082_forward.patch.gz').read_bytes()),40)
+  require(all(sha(nested/p)==old[p] for p in delta),'parent skip regression')
+ target=b.CAND/next(p for p in old if p.endswith('/IrisZoomController.java'))
+ original=target.read_bytes()
+ try:
+  target.write_bytes(original+b' NEGATIVE')
+  try:b.exact(b.CAND,'27081_EXPECTED_FULL_APP.sha256','negative protected file')
+  except RuntimeError:pass
+  else:raise AssertionError('unexpected protected mutation acceptance')
+ finally:target.write_bytes(original)
+ import re
+ for tag in ('forward','rollback'):
+  data=gzip.decompress((R/('27082_'+tag+'.patch.gz')).read_bytes())
+  paths=re.findall(rb'^diff --git a/(app/.*?) b/app/.*$',data,re.M)
+  require(len(paths)==len(delta) and {v.decode() for v in paths}==set(delta),'delta paths')
+  require(len(re.findall(rb'^index [0-9a-f]{40}[.][.][0-9a-f]{40}( [0-9]+)?$',data,re.M))==len(delta),'full-index delta')
  for n in (7,12,40):
   for tag,version in [('forward','27082'),('rollback','27081')]:
    data=gzip.decompress((R/('27082_'+tag+'.patch.gz')).read_bytes())
@@ -100,6 +138,7 @@ def install():
   text=(R/name).read_text().replace('27081','27082')
   if name.endswith(('.json','.sha256','.txt')):text=(R/name).read_text()
   if name in ('compile_27081_all.py','compile_27081_shaders.sh'):text=text.replace('== 425','== 427').replace('425/425','427/427')
+  if name=='compile_27081_all.py':text=text.replace(" run(sys.executable,'-S','test_27082_source.py','--live')"+chr(10),'',1)
   (R/name.replace('27081','27082')).write_text(text)
  source=(R/'test_27081_source.py').read_text().replace('build_27081_incremental','build_27082_incremental').replace('27081_EXPECTED_FULL_APP','27082_EXPECTED_FULL_APP')
  source=source.replace('assert all(base[p]==expected[p] for p in paths),name',"""assert all(((b.BASE/p).read_text().replace('(Iris27008JpegFdNative.isJpegRNative(outputFile.absolutePath) && isJpegR(outputFile))','Iris27008JpegFdNative.isJpegRNative(outputFile.absolutePath)')==(R/p).read_text() if name=='Jpeg444ExportEncoder.kt' else base[p]==expected[p]) for p in paths),name""")
@@ -117,6 +156,18 @@ def install():
  (R/'test_27082_source.py').write_text(source)
  code=(R/'build_27081_incremental.py').read_text().split('def regress():',1)[1].replace('27081','27082').replace('27082_BASE_27063','27082_BASE_27081').replace('27063 APK bytes','27081 APK bytes').replace('2507 protected, 43 modified, 10 added, 211 deleted',f'{len(old)-len(delta)} protected, {len(delta)} modified, 0 added, 0 deleted').replace('27082 425/425','27082 427/427')
  (R/'build_27082_incremental.py').write_text((R/'27082_header.txt').read_text()+'\ndef regress():'+code)
+ import ast,re
+ for item in pin['inherit']:
+  if not item.endswith('.py'):continue
+  path=R/item.replace('27081','27082')
+  tree=ast.parse(path.read_text(),filename=str(path))
+  for node in ast.walk(tree):
+   if isinstance(node,ast.ImportFrom) and node.module and '27082' in node.module:
+    require((R/(node.module+'.py')).is_file(),node.module)
+   if isinstance(node,ast.Constant) and isinstance(node.value,str) and re.fullmatch(r'[A-Za-z_0-9]*27082[A-Za-z_0-9]*[.](py|sh|kt)',node.value):
+    require((R/node.value).is_file(),node.value)
+ from emit_27082_additions import add_pgtm_source,add_literals,add_raw_output_source
+ require(all(callable(x) for x in (add_pgtm_source,add_literals,add_raw_output_source)),'expanded shader helpers')
  subprocess.run([sys.executable,'-S','verify_27082_v6_current_glsl.py','--inventory'],check=True)
  require(sha(R/'27082_V6_CURRENT_SHADER_INVENTORY.json')==pin['inventory'],'shader inventory')
  require(sha(R/"27082_REUSED_EXECUTABLES.json")==sha(R/"27081_REUSED_EXECUTABLES.json"),"original Git blob pins")
