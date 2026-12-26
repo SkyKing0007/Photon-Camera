@@ -382,7 +382,7 @@ assert 'cameraEventsListener.onProcessingStarted("Experiment C ZSL snapshot acqu
 assert 'snapshotReference27061' in shutter and 'referenceFirst27061' in spool and 'snapshotNormalEndTs27061' in burst
 if live:assert 'shutterReference27061=burst.hdrSnapshot27061' in read('Iris26975CDonorStackFrameAdapter.kt')
 if live:assert 'val frozen=normalIndices.filter { frames[it].shutterReference27061 }' in read('GlesMgcRawBaseFrameSelector.kt')
-assert (b.BASE/gp).read_text().replace('                                dump27037?.selectFinalToneRegions27037(data,sampleSize)\n','')==stripDiagnosticGain27076((R/gp).read_text())
+assert (b.BASE/gp).read_text().replace('                                dump27037?.selectFinalToneRegions27037(data,sampleSize)\n','')==stripDiagnosticGain27076(prior_tone())
 if live:assert 'Iris27062CSnapshotPolicy.anchorEpoch' not in read('GlesMgcRawBaseFrameSelector.kt') and 'Iris27062CSnapshotPolicy.ownedNormal27066' in read('GlesMgcRawBaseFrameSelector.kt') and 'Iris27062CSnapshotPolicy.longBlur' in read('GlesMgcRawBaseFrameSelector.kt')
 if live:assert 'ShortState27062.CONTRADICTORY' in read('Iris26998GlesMgcRawSpatialStacker.kt')
 assert 'physicalRoleMatches27062' in burst
