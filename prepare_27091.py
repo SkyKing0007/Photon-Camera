@@ -192,6 +192,15 @@ def install():
  for name in pin['inherit']:
   text=(R/name).read_text().replace('27081','27091')
   if name.endswith(('.json','.sha256','.txt')):text=(R/name).read_text()
+  if name=='test_27081_lkr_host.py':
+   # V2: only the existing RAW-ingress fixture is adapted to the approved NORMAL/LONG contract.
+   # The sealed replacement is compared to the predecessor outside that fixture.
+   corrected=(R/'test_27091_lkr_host.py').read_text()
+   begin="(a/'RawIngress27041.kt').write_text("
+   end="\nburst=R/"
+   require(text.count(begin)==corrected.count(begin)==1 and text.count(end)==corrected.count(end)==1,'RAW ingress fixture boundaries')
+   require(text[:text.index(begin)]==corrected[:corrected.index(begin)] and text[text.index(end):]==corrected[corrected.index(end):],'unrelated host checks changed')
+   continue
   if name in ('27081_EXPANDED_SHADER.sha256','test_27081_hdr_host.py','test_27081_short_semantics.py'):continue
   if name in ('compile_27081_all.py','compile_27081_shaders.sh'):text=text.replace('== 425','== 428').replace('425/425','428/428')
   if name in ('compile_27081_all.py','compile_27081_shaders.sh'):text=text.replace('== 162','== 161')
