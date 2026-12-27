@@ -56,4 +56,4 @@ for raw in range(256):
   if m==1:assert residual==0
   if raw<243:assert local==0
 # Exactly the retained shoulder and SDR-linked gain-map are byte-identical.
-print(f'PASS {cases} bounded admission/taper cases, independent local clipping, 2554 protected files, untouched 27089 tone/UHDR/PGTM and export')
+print(f'PASS {cases} bounded admission/taper cases, independent local clipping, 2553 protected files, untouched 27089 tone/UHDR/PGTM and export')
